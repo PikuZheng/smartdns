@@ -1008,11 +1008,15 @@ impl DB {
             return Some(conn);
         }
 
-        Connection::open_with_flags(
+        let conn = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
-        .ok()
+        .ok()?;
+        conn.execute("PRAGMA cache_size = -2048", []).ok()?;
+        conn.execute("PRAGMA temp_store = MEMORY", []).ok()?;
+
+        Some(conn)
     }
 
     /// # Returns
@@ -1636,6 +1640,20 @@ impl DB {
             step_by_cursor: false,
         };
 
+        // Retrieve data earlier, and avoid initiating a new query before the previous one has been closed.
+        if let Some(p) = param {
+            if let Some(v) = &p.cursor {
+                ret.total_count = v.total_count;
+                ret.step_by_cursor = true;
+            } else {
+                ret.total_count = self.get_domain_list_count(param);
+            }
+            // Return immediately if no matching data.
+            if ret.total_count == 0 {
+                return Ok(ret);
+            }
+        }
+
         let conn = self.get_readonly_conn();
         if conn.as_ref().is_none() {
             return Err("db is not open".into());
@@ -1712,16 +1730,6 @@ impl DB {
 
         if cursor_reverse {
             ret.domain_list.reverse();
-        }
-
-        if let Some(p) = param {
-            if let Some(v) = &p.cursor {
-                ret.total_count = v.total_count;
-                ret.step_by_cursor = true;
-            } else {
-                let total_count = self.get_domain_list_count(param);
-                ret.total_count = total_count;
-            }
         }
 
         dns_log!(
@@ -1887,6 +1895,15 @@ impl DB {
             step_by_cursor: false,
         };
 
+        // Retrieve data earlier, and avoid initiating a new query before the previous one has been closed.
+        if let Some(_p) = param {
+            ret.total_count = self.get_client_list_count(param);
+            // Return immediately if no matching data.
+            if ret.total_count == 0 {
+                return Ok(ret);
+            }
+        }
+
         let conn = self.get_readonly_conn();
         if conn.as_ref().is_none() {
             return Err("db is not open".into());
@@ -1983,10 +2000,6 @@ impl DB {
                     ret.client_list.push(row);
                 }
             }
-        }
-
-        if let Some(_p) = param {
-            ret.total_count = self.get_client_list_count(param);
         }
 
         dns_log!(
