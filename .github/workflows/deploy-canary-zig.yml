@@ -134,6 +134,10 @@ jobs:
           export OPENSSL_LIB_DIR="/workdir/openssl"
           export OPENSSL_INCLUDE_DIR="/workdir/openssl/include"
           export RUSTFLAGS='-C link-arg=-Wl,-rpath,./ -C target-feature=-crt-static'
+          export CARGO_PROFILE_RELEASE_OPT_LEVEL=s
+          export CARGO_PROFILE_RELEASE_STRIP=true
+          export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+          export CARGO_PROFILE_RELEASE_PANIC=abort
           if  test "$GOARCH" = "armv7" ;then
             apt update && apt install -y software-properties-common
             add-apt-repository -y universe && add-apt-repository -y multiverse
@@ -145,6 +149,7 @@ jobs:
             cp /usr/local/musl/armv7-unknown-linux-musleabihf/lib/libgcc_s.so.1 ./
             cp /usr/local/musl/armv7-unknown-linux-musleabihf/lib/libstdc++.so.6 ./
           else
+            export CARGO_PROFILE_RELEASE_LTO=true
             cargo build --release --target=$GOARCH-unknown-linux-musl
             cp ./target/$GOARCH-unknown-linux-musl/release/libsmartdns_ui.so ./
             cp /usr/local/musl/$GOARCH-unknown-linux-musl/lib/libgcc_s.so.1 ./
@@ -160,13 +165,12 @@ jobs:
           cd ${{ github.workspace }}
           cat >> Dockerfile.unknown << 'EOF'
           FROM alpine:3.24
-          ENV TZ="Asia/Shanghai"
+          ENV TZ="CST-8"
           ENV MALLOC_CONF="background_thread:false,dirty_decay_ms:0,muzzy_decay_ms:0,narenas:1,tcache:false,metadata_thp:disabled,oversize_threshold:0,retain:false,lg_extent_max_active_fit:2"
           COPY ./src/smartdns /usr/sbin
-          COPY ./openssl/libcrypto.so ./openssl/libssl.so ./libz.so.1 ./plugin/smartdns-ui/libsmartdns_ui.so ./plugin/smartdns-ui/libgcc_s.so.1 ./plugin/smartdns-ui/libstdc++.so.6 ./jemalloc/lib/libjemalloc.so.2 /usr/lib
+          COPY ./plugin/smartdns-ui/libsmartdns_ui.so ./plugin/smartdns-ui/libgcc_s.so.1 ./plugin/smartdns-ui/libstdc++.so.6 ./jemalloc/lib/libjemalloc.so.2 /usr/lib
           COPY ./smartdns-webui/out /wwwroot
-          RUN apk add --no-cache tzdata ca-certificates && (ldd /usr/sbin/smartdns 2>&1 | grep -q "libatomic.so" && apk add --no-cache libatomic || true)
-          RUN ln -sf /usr/lib/libssl.so /usr/lib/libssl.so.3 && ln -sf /usr/lib/libcrypto.so /usr/lib/libcrypto.so.3
+          RUN apk --no-log add --no-cache ca-certificates && (ldd /usr/sbin/smartdns 2>&1 | grep -q "libatomic.so" && apk --no-log add --no-cache libatomic || true)
           RUN ln -sf /usr/lib/libsmartdns_ui.so /usr/lib/smartdns_ui.so
           EXPOSE 53/udp 53/tcp 6080/tcp
           VOLUME "/etc/smartdns/"
@@ -178,6 +182,28 @@ jobs:
             docker buildx build --no-cache --platform linux/arm/v7 --push -t pikuzheng/smartdns:ui-$GOARCH-canary -f Dockerfile.unknown .
           else
             docker buildx build --no-cache --platform linux/$GOARCH --push -t pikuzheng/smartdns:ui-$GOARCH-canary -f Dockerfile.unknown .
+          fi
+          cat >> Dockerfile.minimum << 'EOF'
+          FROM alpine:3.24 AS builder
+          RUN apk add --no-cache ca-certificates
+          FROM scratch
+          ENV TZ="CST-8"
+          COPY ./src/smartdns /usr/sbin/smartdns
+          COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/cert.pem
+          COPY --from=builder /lib/ld-musl-GOARCH.so.1 /lib/ld-musl-GOARCH.so.1
+          COPY ./zlib/libz.so.1.3.2 /usr/lib/libz.so.1
+          COPY ./openssl/libcrypto.so.3 ./openssl/libssl.so.3 ./plugin/smartdns-ui/libsmartdns_ui.so ./plugin/smartdns-ui/libgcc_s.so.1  ./plugin/smartdns-ui/libstdc++.so.6 ./jemalloc/lib/libjemalloc.so.2 /usr/lib
+          COPY ./smartdns-webui/out /wwwroot
+          EXPOSE 53/udp 53/tcp 6080/tcp
+          VOLUME "/etc/smartdns/"
+          CMD ["/usr/sbin/smartdns", "-S", "-f", "-x", "-p -"]
+          EOF
+          if  test "$GOARCH" = "armv7" ;then
+            sed -i "s/GOARCH/armhf/g" Dockerfile.minimum
+            docker buildx build --no-cache --platform linux/arm/v7 --push -t pikuzheng/smartdns:$GOARCH-minimum -f Dockerfile.minimum .
+          else
+            sed -i "s/GOARCH/$GOARCH/g" Dockerfile.minimum
+            docker buildx build --no-cache --platform linux/$GOARCH --push -t pikuzheng/smartdns:$GOARCH-minimum -f Dockerfile.minimum .
           fi
       - name: send to tencent cloud
         continue-on-error: true
@@ -230,6 +256,43 @@ jobs:
           cd ${{ github.workspace }}/package/openwrt
           chmod +x make_openwrt_withui.sh
           docker run -i --rm -v ${{ github.workspace }}:/workdir alpine:3 sh -c "apk update && apk add tar && /workdir/package/openwrt/make_openwrt_withui.sh -o /workdir/build --arch all --filearch $GOARCH-canary --ver ${{needs.get-version.outputs.CUR_VERSION}}"
+      - name: rebuild-smartdns-static
+        run: |
+          cd ${{ github.workspace }}
+          rm ${{ github.workspace }}/build/* || true
+          mkdir -p ${{ github.workspace }}/build || true
+          rm docker-openssl.sh || true
+          cat >> docker-openssl.sh << EOF
+          apk add perl make coreutils tar pkgconfig dpkg binutils autoconf zig
+          mkdir -p /usr/local/zig/bin
+          if [ "$GOARCH" == "armv7" ] ;then
+            printf '#!/bin/sh\nexec zig cc -target arm-linux-musleabihf "\044@"\n' > /usr/local/zig/bin/gcc
+            printf '#!/bin/sh\nexec zig c++ -target arm-linux-musleabihf "\044@"\n' > /usr/local/zig/bin/g++
+          else
+            printf '#!/bin/sh\nexec zig cc -target $GOARCH-linux-musl "\044@"\n' > /usr/local/zig/bin/gcc
+            printf '#!/bin/sh\nexec zig c++ -target $GOARCH-linux-musl "\044@"\n' > /usr/local/zig/bin/g++
+          fi
+          cp /usr/local/zig/bin/gcc /usr/local/zig/bin/cc
+          cp /usr/local/zig/bin/gcc /usr/local/zig/bin/clang
+          cp /usr/local/zig/bin/g++ /usr/local/zig/bin/c++
+          cp /usr/local/zig/bin/g++ /usr/local/zig/bin/clang++
+          printf '#!/bin/sh\nexec zig ar "\044@"\n' > /usr/local/zig/bin/ar
+          chmod +x /usr/local/zig/bin/*
+          export PATH=/usr/local/zig/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+          export CC=gcc
+          cd /workdir
+          if [ "$GOARCH" == "armv7" ] ;then
+            export CFLAGS="-O2 -fPIC -ffunction-sections -fdata-sections -fomit-frame-pointer -fno-unwind-tables -fno-asynchronous-unwind-tables -I/workdir/openssl/include -Wno-error=date-time -I/workdir/zlib -DWITH_ZLIB"
+            export LDFLAGS="-L /workdir/openssl -L /workdir/zlib -Wl,-s,-z,nocopyreloc -Wl,-Bstatic -lz"
+          else
+            export CFLAGS="-O2 -fPIC -flto -ffunction-sections -fdata-sections -fomit-frame-pointer -fno-unwind-tables -fno-asynchronous-unwind-tables -I/workdir/openssl/include -Wno-error=date-time -I/workdir/zlib -DWITH_ZLIB"
+            export LDFLAGS="-L /workdir/openssl -L /workdir/zlib -Wl,-s,-z,nocopyreloc -flto -Wl,-Bstatic -lz"
+          fi
+          ./package/build-pkg.sh --platform openwrt --arch all --filearch $GOARCH-canary-static-no_ui --static --outputdir /workdir/build
+          #zig objcopy --strip-all /workdir/src/smartdns || true
+          EOF
+          sed -i "s/VER=.*/VER=${{needs.get-version.outputs.CUR_VERSION}}/" ${{ github.workspace }}/package/build-pkg.sh
+          docker run -i --rm -v ${{ github.workspace }}:/workdir alpine:3.24 sh /workdir/docker-openssl.sh
       - name: general tag and release ipk
         id: tag
         run: |
@@ -246,6 +309,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.TOKEN }}
         with:
           tag_name: ${{ steps.tag.outputs.release_tag }}
+          prerelease: true
           body_path: release.txt
           files: |
             ${{ github.workspace }}/build/*
@@ -263,5 +327,6 @@ jobs:
         run: |
           docker login --username=${{ secrets.DOCKER_USERNAME }} --password='${{ secrets.DOCKER_PASSWORD }}' && \
           docker buildx imagetools create  -t pikuzheng/smartdns:canary pikuzheng/smartdns:ui-x86_64-canary pikuzheng/smartdns:ui-aarch64-canary pikuzheng/smartdns:ui-armv7-canary
+          docker buildx imagetools create  -t pikuzheng/smartdns:minimum pikuzheng/smartdns:x86_64-minimum pikuzheng/smartdns:aarch64-minimum pikuzheng/smartdns:armv7-minimum || true
           docker login ccr.ccs.tencentyun.com --username=${{ secrets.CCR_USERNAME }} --password='${{ secrets.CCR_PASSWORD }}' && \
           docker buildx imagetools create  -t pikuzheng/smartdns:canary pikuzheng/smartdns:ui-x86_64-canary pikuzheng/smartdns:ui-aarch64-canary pikuzheng/smartdns:ui-armv7-canary || true
