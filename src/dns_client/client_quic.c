@@ -420,7 +420,7 @@ static int _dns_client_process_quic_stream_read(struct dns_server_info *server_i
                     data[2] == 0 && data[3] == 0) {
                     unsigned short qid = htons(conn_stream->query_id);
                     memcpy(data + 2, &qid, 2);
-                    stream_ret = _dns_client_recv(server_info, data + 2, len, &server_info->addr, server_info->ai_addrlen);
+                    stream_ret = _dns_client_recv(server_info, data + 2, len, NULL, 0);
                 }
             } else {
                 stream_ret = -1;

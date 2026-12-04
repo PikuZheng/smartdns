@@ -22,6 +22,16 @@
 #include "server.h"
 #include "gtest/gtest.h"
 
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <thread>
+
+extern "C" {
+#include "smartdns/util.h"
+#include "dns_client/query.h"
+}
+
 class Server : public ::testing::Test
 {
   protected:
@@ -552,6 +562,191 @@ speed-check-mode none
 	EXPECT_EQ(client.GetStatus(), "NOERROR");
 	EXPECT_EQ(client.GetAnswer()[0].GetName(), "a.com");
 	EXPECT_EQ(client.GetAnswer()[0].GetData(), "1.2.3.6");
+}
+
+static void ExpectQuestionMismatchRejected(const char *qname, int qtype, int qclass)
+{
+	smartdns::MockServer upstream;
+	smartdns::Server server;
+
+	upstream.Start("udp://0.0.0.0:61053", [=](struct smartdns::ServerRequestContext *request) {
+		request->echo_question = false;
+		dns_add_domain(request->response_packet, qname, qtype, qclass);
+		unsigned char addr[DNS_RR_A_LEN] = {9, 9, 9, 9};
+		dns_add_A(request->response_packet, DNS_RRS_AN, qname, 60, addr);
+		return smartdns::SERVER_REQUEST_OK;
+	});
+
+	server.Start(R"""(bind [::]:60053
+server 127.0.0.1:61053
+)""");
+
+	smartdns::Client client;
+	ASSERT_TRUE(client.Query("a.com", 60053));
+	std::cout << client.GetResult() << std::endl;
+	EXPECT_EQ(client.GetStatus(), "SERVFAIL");
+	EXPECT_EQ(client.GetAnswerNum(), 0);
+}
+
+TEST_F(Server, response_from_unsent_server_is_dropped)
+{
+	smartdns::MockServer server_a;
+	smartdns::MockServer server_b;
+	smartdns::Server server;
+	std::atomic<unsigned short> a_query_id{0};
+
+	server_a.Start("udp://0.0.0.0:61053", [&](struct smartdns::ServerRequestContext *request) {
+		if (request->qtype != DNS_T_A || request->domain != "a.com") {
+			return smartdns::SERVER_REQUEST_SOA;
+		}
+		a_query_id.store(request->packet->head.id);
+		std::this_thread::sleep_for(std::chrono::milliseconds(300));
+		smartdns::MockServer::AddIP(request, "a.com", "1.2.3.4", 611);
+		return smartdns::SERVER_REQUEST_OK;
+	});
+
+	server_b.Start("udp://0.0.0.0:61054", [&](struct smartdns::ServerRequestContext *request) {
+		if (request->qtype != DNS_T_A) {
+			return smartdns::SERVER_REQUEST_SOA;
+		}
+		unsigned short forged_id = a_query_id.load();
+		if (forged_id == 0 || request->domain != "b.com") {
+			smartdns::MockServer::AddIP(request, "b.com", "1.2.3.5", 611);
+			return smartdns::SERVER_REQUEST_OK;
+		}
+
+		/* Upstream B answers a query that was only sent to A, using A's ID. */
+		request->echo_question = false;
+		request->response_packet->head.id = forged_id;
+		dns_add_domain(request->response_packet, "a.com", DNS_T_A, DNS_C_IN);
+		unsigned char addr[DNS_RR_A_LEN] = {1, 2, 3, 9};
+		dns_add_A(request->response_packet, DNS_RRS_AN, "a.com", 60, addr);
+		return smartdns::SERVER_REQUEST_OK;
+	});
+
+	server.Start(R"""(bind [::]:60053
+server 127.0.0.1:61053 -e -group aa
+server 127.0.0.1:61054 -e -group bb
+nameserver /a.com/aa
+nameserver /b.com/bb
+)""");
+
+	smartdns::Client client_a;
+	std::thread thread_a([&]() { client_a.Query("a.com", 60053); });
+	while (a_query_id.load() == 0) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
+
+	smartdns::Client client_b;
+	client_b.Query("b.com", 60053);
+	thread_a.join();
+
+	std::cout << client_a.GetResult() << std::endl;
+	ASSERT_EQ(client_a.GetStatus(), "NOERROR");
+	ASSERT_EQ(client_a.GetAnswerNum(), 1);
+	EXPECT_EQ(client_a.GetAnswer()[0].GetData(), "1.2.3.4");
+}
+
+TEST_F(Server, response_question_qname_mismatch_is_dropped)
+{
+	ExpectQuestionMismatchRejected("b.com", DNS_T_A, DNS_C_IN);
+}
+
+TEST_F(Server, response_question_qtype_mismatch_is_dropped)
+{
+	ExpectQuestionMismatchRejected("a.com", DNS_T_AAAA, DNS_C_IN);
+}
+
+TEST_F(Server, response_question_qclass_mismatch_is_dropped)
+{
+	ExpectQuestionMismatchRejected("a.com", DNS_T_A, 3);
+}
+
+TEST_F(Server, response_without_question_is_accepted_for_single_candidate)
+{
+	smartdns::MockServer upstream;
+	smartdns::Server server;
+
+	upstream.Start("udp://0.0.0.0:61053", [](struct smartdns::ServerRequestContext *request) {
+		if (request->qtype != DNS_T_A) {
+			return smartdns::SERVER_REQUEST_SOA;
+		}
+		request->echo_question = false;
+		unsigned char addr[DNS_RR_A_LEN] = {1, 2, 3, 4};
+		dns_add_A(request->response_packet, DNS_RRS_AN, "a.com", 60, addr);
+		return smartdns::SERVER_REQUEST_OK;
+	});
+
+	server.Start(R"""(bind [::]:60053
+server 127.0.0.1:61053
+)""");
+
+	smartdns::Client client;
+	ASSERT_TRUE(client.Query("a.com", 60053));
+	std::cout << client.GetResult() << std::endl;
+	ASSERT_EQ(client.GetStatus(), "NOERROR");
+	ASSERT_EQ(client.GetAnswerNum(), 1);
+	EXPECT_EQ(client.GetAnswer()[0].GetData(), "1.2.3.4");
+}
+
+TEST_F(Server, response_without_question_is_rejected_for_ambiguous_candidates)
+{
+	smartdns::MockServer upstream;
+	smartdns::Server server;
+
+	upstream.Start("udp://0.0.0.0:61053", [](struct smartdns::ServerRequestContext *request) {
+		return smartdns::SERVER_REQUEST_NO_RESPONSE;
+	});
+
+	server.Start(R"""(bind [::]:60053
+server 127.0.0.1:61053
+)""");
+
+	struct dns_server_info *server_info = NULL;
+	pthread_mutex_lock(&client.server_list_lock);
+	if (!list_empty(&client.dns_server_list)) {
+		server_info = list_first_entry(&client.dns_server_list, struct dns_server_info, list);
+	}
+	pthread_mutex_unlock(&client.server_list_lock);
+	ASSERT_NE(server_info, nullptr);
+
+	struct dns_query_struct q1 = {};
+	struct dns_query_struct q2 = {};
+	for (struct dns_query_struct *query : {&q1, &q2}) {
+		pthread_mutex_init(&query->lock, nullptr);
+		INIT_LIST_HEAD(&query->dns_request_list);
+		INIT_LIST_HEAD(&query->conn_stream_list);
+		INIT_HLIST_NODE(&query->domain_node);
+		hash_init(query->sent_server_map);
+		atomic_set(&query->refcnt, 1);
+		query->sid = 0x1234;
+		query->qtype = DNS_T_A;
+		safe_strncpy(query->domain, "a.com", sizeof(query->domain));
+		ASSERT_EQ(_dns_client_query_sent_server_add(query, server_info), 0);
+		pthread_mutex_lock(&client.domain_map_lock);
+		hash_add(client.domain_map, &query->domain_node, 0);
+		list_add_tail(&query->dns_request_list, &client.dns_request_list);
+		pthread_mutex_unlock(&client.domain_map_lock);
+	}
+
+	EXPECT_EQ(_dns_client_get_request_by_server(0x1234, server_info), nullptr);
+
+	for (struct dns_query_struct *query : {&q1, &q2}) {
+		pthread_mutex_lock(&client.domain_map_lock);
+		list_del_init(&query->dns_request_list);
+		hash_del(&query->domain_node);
+		pthread_mutex_unlock(&client.domain_map_lock);
+
+		unsigned long bucket = 0;
+		struct hlist_node *tmp = nullptr;
+		struct dns_query_sent_server *entry = nullptr;
+		hash_for_each_safe(query->sent_server_map, bucket, tmp, entry, node)
+		{
+			hash_del(&entry->node);
+			free(entry);
+		}
+		pthread_mutex_destroy(&query->lock);
+	}
 }
 
 TEST_F(Server, case_insensitive)
