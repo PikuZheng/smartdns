@@ -28,6 +28,8 @@ extern "C" {
 int _dns_server_second_ping_check(struct dns_request *request);
 
 int _dns_server_check_speed(struct dns_request *request, char *ip);
+
+void _dns_server_ping_ip_pool_remove_all(void);
 #ifdef __cplusplus
 }
 #endif /*__cplusplus */
