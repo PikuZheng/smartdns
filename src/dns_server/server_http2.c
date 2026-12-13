@@ -84,6 +84,14 @@ static void _dns_server_http2_process_stream(struct dns_server_conn_tls_client *
 	uint8_t buf[DNS_IN_PACKSIZE];
 	int len = 0;
 
+	/* New h2 connection rejected due to query limit: reply 429 and close the stream. */
+	if (tls_client->tcp.head.query_limit_reject) {
+		tls_client->tcp.head.query_limit_reject = 0;
+		_dns_server_http2_send_response(stream, 429, "text/plain", "Too Many Requests", strlen("Too Many Requests"));
+		tls_client->tcp.head.close_after_send = 1;
+		goto close_out;
+	}
+
 	const char *method = http2_stream_get_method(stream);
 	if (method == NULL) {
 		return;
@@ -329,6 +337,12 @@ int _dns_server_process_http2(struct dns_server_conn_tls_client *tls_client, str
 				}
 			}
 		}
+	}
+
+	/* New h2 connection rejected due to query limit: close after the 429 response is flushed. */
+	if (tls_client->tcp.head.close_after_send) {
+		_dns_server_client_close(&tls_client->tcp.head);
+		return 0;
 	}
 
 update_epoll:
