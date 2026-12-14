@@ -36,6 +36,8 @@
 #include <sys/epoll.h>
 #include <sys/socket.h>
 
+#define TLS_HANDSHAKE_LOOP_BUDGET_MS 100
+
 static int alpn_select_cb(SSL *ssl, const unsigned char **out, unsigned char *outlen, const unsigned char *in,
 						  unsigned int inlen, void *arg)
 {
@@ -406,9 +408,31 @@ int _dns_server_process_tls(struct dns_server_conn_tls_client *tls_client, struc
 {
 	int ret = 0;
 	int ssl_ret = 0;
+	unsigned long elapsed = 0;
+	unsigned long current = 0;
 	struct epoll_event fd_event;
 
 	if (tls_client->tcp.status == DNS_SERVER_CLIENT_STATUS_CONNECTING) {
+		/* `now` is the timestamp taken right after epoll_wait(), so it marks the
+		 * start of this event batch. Measure total batch time here, not just the
+		 * time spent in SSL_accept(): a batch already busy with UDP/TCP work has
+		 * less room for expensive handshakes. */
+		current = get_tick_count();
+		if (current >= now) {
+			elapsed = current - now;
+		}
+
+		/* Always allow the first handshake of a batch. Only check the budget
+		 * after one handshake has been started, so a batch never ends up with
+		 * zero handshakes merely because other events consumed the time. */
+		if (server.tls_handshake_num_in_loop > 0 && elapsed >= TLS_HANDSHAKE_LOOP_BUDGET_MS) {
+			/* Defer the remaining handshakes. No epoll state is changed here:
+			 * the socket is level-triggered and still has an unread ClientHello,
+			 * so it will be reported again in the next event loop iteration. */
+			return 0;
+		}
+		server.tls_handshake_num_in_loop++;
+
 		/* do SSL hand shake */
 		ret = _ssl_do_accept(tls_client);
 		if (ret <= 0) {

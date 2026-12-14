@@ -442,6 +442,8 @@ struct dns_server {
 	pthread_mutex_t request_list_lock;
 	struct list_head request_list;
 	atomic_t request_num;
+	/* TLS handshakes already started in the current epoll loop. */
+	int tls_handshake_num_in_loop;
 
 	struct dns_ping_ip_pool ping_ip_pool;
 
