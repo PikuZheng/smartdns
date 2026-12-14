@@ -210,6 +210,7 @@ static struct config_item _config_item[] = {
 	CONF_CUSTOM("nftset-no-speed", _config_nftset_no_speed, NULL),
 	CONF_CUSTOM("speed-check-mode", _config_speed_check_mode, NULL),
 	CONF_INT("tcp-idle-time", &dns_conf.tcp_idle_time, 0, 3600),
+	CONF_INT("http2-max-streams", &dns_conf.http2_max_streams, 0, CONF_INT_MAX),
 	CONF_SSIZE("cache-size", &dns_conf.cachesize, -1, CONF_INT_MAX),
 	CONF_SSIZE("cache-mem-size", &dns_conf.cache_max_memsize, 0, CONF_INT_MAX),
 	CONF_CUSTOM("cache-file", _config_option_parser_filepath, (char *)&dns_conf.cache_file),
@@ -414,6 +415,7 @@ static void _dns_conf_default_value_init(void)
 
 	dns_conf.max_query_limit = DNS_MAX_QUERY_LIMIT;
 	dns_conf.tcp_idle_time = 120;
+	dns_conf.http2_max_streams = 4096;
 	dns_conf.local_ptr_enable = 1;
 	dns_conf.audit_size = 1024 * 1024;
 	dns_conf.cache_checkpoint_time = DNS_DEFAULT_CHECKPOINT_TIME;

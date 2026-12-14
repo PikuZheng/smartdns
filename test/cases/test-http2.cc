@@ -580,6 +580,12 @@ class HTTP2DoHClient
 
 	bool QueryStatus(const std::vector<uint8_t> &request, int *status, std::vector<uint8_t> *response)
 	{
+		return QueryStatusWithContentLength(request, request.size(), status, response);
+	}
+
+	bool QueryStatusWithContentLength(const std::vector<uint8_t> &request, size_t advertised_content_length,
+									  int *status, std::vector<uint8_t> *response)
+	{
 		if (ctx_ == nullptr || response == nullptr || status == nullptr) {
 			last_error_ = "query status without connected ctx";
 			return false;
@@ -592,7 +598,7 @@ class HTTP2DoHClient
 		}
 
 		char content_length[32];
-		snprintf(content_length, sizeof(content_length), "%zu", request.size());
+		snprintf(content_length, sizeof(content_length), "%zu", advertised_content_length);
 		struct http2_header_pair headers[4] = {{"content-type", "application/dns-message"},
 											   {"accept", "application/dns-message"},
 											   {"content-length", content_length},
@@ -608,6 +614,97 @@ class HTTP2DoHClient
 		bool ok = WaitAnyResponse(stream, status, response);
 		http2_stream_close(stream);
 		return ok;
+	}
+
+	bool QueryStatusHeadersWithContentLength(size_t advertised_content_length, int *status,
+											  std::vector<uint8_t> *response)
+	{
+		if (ctx_ == nullptr || response == nullptr || status == nullptr) {
+			last_error_ = "query status without connected ctx";
+			return false;
+		}
+
+		struct http2_stream *stream = http2_stream_new(ctx_);
+		if (stream == nullptr) {
+			last_error_ = "http2_stream_new failed";
+			return false;
+		}
+
+		char content_length[32];
+		snprintf(content_length, sizeof(content_length), "%zu", advertised_content_length);
+		struct http2_header_pair headers[4] = {{"content-type", "application/dns-message"},
+											   {"accept", "application/dns-message"},
+											   {"content-length", content_length},
+											   {NULL, NULL}};
+
+		/* Send HEADERS only: no DATA and no END_STREAM. The server must reject at
+		 * the HEADERS stage, before content-length consistency is checked. */
+		if (http2_stream_set_request(stream, "POST", "/dns-query", NULL, headers) != 0) {
+			last_error_ = "set request failed";
+			http2_stream_close(stream);
+			return false;
+		}
+
+		bool ok = WaitAnyResponse(stream, status, response);
+		http2_stream_close(stream);
+		return ok;
+	}
+
+	bool QueryWithoutContentLengthWaitReset(const std::vector<uint8_t> &request, bool *reset,
+											bool *connection_closed)
+	{
+		if (ctx_ == nullptr || reset == nullptr || connection_closed == nullptr) {
+			last_error_ = "query reset without connected ctx";
+			return false;
+		}
+
+		*reset = false;
+		*connection_closed = false;
+
+		struct http2_stream *stream = http2_stream_new(ctx_);
+		if (stream == nullptr) {
+			last_error_ = "http2_stream_new failed";
+			return false;
+		}
+
+		struct http2_header_pair headers[3] = {{"content-type", "application/dns-message"},
+											   {"accept", "application/dns-message"},
+											   {NULL, NULL}};
+		if (http2_stream_set_request(stream, "POST", "/dns-query", NULL, headers) != 0 ||
+			http2_stream_write_body(stream, request.data(), request.size(), 1) < 0) {
+			last_error_ = "write request failed";
+			http2_stream_close(stream);
+			return false;
+		}
+
+		for (int i = 0; i < 300; i++) {
+			struct pollfd pfd = {fd_, POLLIN, 0};
+			poll(&pfd, 1, 10);
+
+			int ret = http2_ctx_poll(ctx_, NULL, 0, NULL);
+			if (ret < 0 && ret != HTTP2_ERR_EAGAIN) {
+				last_error_ = std::string("http2 poll failed: ") + http2_error_to_string(ret);
+				http2_stream_close(stream);
+				return false;
+			}
+
+			if (http2_stream_is_reset(stream)) {
+				*reset = true;
+				break;
+			}
+
+			if (http2_ctx_is_closed(ctx_)) {
+				break;
+			}
+		}
+
+		*connection_closed = http2_ctx_is_closed(ctx_) != 0;
+		if (!*reset) {
+			last_error_ = std::string("stream reset not received, connection_closed=") +
+						  std::to_string(*connection_closed);
+		}
+		http2_stream_close(stream);
+		return *reset;
 	}
 
 	bool StartQuery(const std::vector<uint8_t> &request, PendingResponse *pending)
@@ -2437,4 +2534,64 @@ log-level error
 	EXPECT_EQ(DnsResponseRcode(pending1[0].response), DNS_RC_NOERROR);
 
 	client1.ClosePending(&pending1);
+}
+
+TEST(HTTP2, DownstreamDohServerRejectsLargeContentLengthWith413)
+{
+	Defer
+	{
+		unlink("/tmp/smartdns-cert.pem");
+		unlink("/tmp/smartdns-key.pem");
+	};
+
+	smartdns::Server server;
+	ASSERT_TRUE(server.Start(R"""(bind-https [::]:60053 -alpn h2
+address /example.com/1.2.3.4
+speed-check-mode none
+log-level error
+)"""));
+
+	usleep(200000);
+
+	HTTP2DoHClient client;
+	ASSERT_TRUE(client.Connect("127.0.0.1", 60053)) << client.LastError();
+
+	std::vector<uint8_t> request = BuildDnsQuery("a.com", 0x4101);
+	ASSERT_FALSE(request.empty());
+
+	int status = 0;
+	std::vector<uint8_t> response;
+	ASSERT_TRUE(client.QueryStatusHeadersWithContentLength(10 * 1024 + 1, &status, &response))
+		<< client.LastError();
+	EXPECT_EQ(status, 413);
+}
+
+TEST(HTTP2, DownstreamDohServerResetsStreamWhenBodyExceeds10KiBWithoutContentLength)
+{
+	Defer
+	{
+		unlink("/tmp/smartdns-cert.pem");
+		unlink("/tmp/smartdns-key.pem");
+	};
+
+	smartdns::Server server;
+	ASSERT_TRUE(server.Start(R"""(bind-https [::]:60053 -alpn h2
+address /example.com/1.2.3.4
+speed-check-mode none
+log-level error
+)"""));
+
+	usleep(200000);
+
+	HTTP2DoHClient client;
+	ASSERT_TRUE(client.Connect("127.0.0.1", 60053)) << client.LastError();
+
+	std::vector<uint8_t> oversized_body(10 * 1024 + 1, 0x41);
+	bool reset = false;
+	bool connection_closed = false;
+	ASSERT_TRUE(client.QueryWithoutContentLengthWaitReset(oversized_body, &reset, &connection_closed))
+		<< client.LastError();
+
+	EXPECT_TRUE(reset);
+	EXPECT_FALSE(connection_closed);
 }

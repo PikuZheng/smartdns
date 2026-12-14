@@ -721,6 +721,7 @@ struct dns_config {
 	int bind_cert_generate;
 	char need_cert;
 	int tcp_idle_time;
+	int http2_max_streams;
 	ssize_t cachesize;
 	ssize_t cache_max_memsize;
 	struct dns_servers servers[DNS_MAX_SERVERS];

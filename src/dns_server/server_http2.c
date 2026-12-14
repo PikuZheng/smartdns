@@ -31,7 +31,9 @@
 #include <string.h>
 #include <unistd.h>
 
-#define DNS_SERVER_HTTP2_MAX_CONCURRENT_STREAMS 4096
+/* Bound on poll iterations per event, independent from the configured
+ * per-connection concurrent stream limit. */
+#define DNS_SERVER_HTTP2_MAX_LOOP_COUNT 4096
 
 static int _http2_server_bio_read(void *private_data, uint8_t *buf, int len)
 {
@@ -98,6 +100,20 @@ static void _dns_server_http2_process_stream(struct dns_server_conn_tls_client *
 	}
 
 	if (strcasecmp(method, "POST") == 0) {
+		/* HEADERS stage: reject a declared body larger than the DNS packet
+		 * buffer before any DATA frame is buffered. */
+		const char *content_length_str = http2_stream_get_header(stream, "content-length");
+		if (content_length_str && content_length_str[0] != '\0') {
+			char *endptr = NULL;
+			errno = 0;
+			long content_length = strtol(content_length_str, &endptr, 10);
+			if (endptr != content_length_str && *endptr == '\0' && errno != ERANGE &&
+				content_length > DNS_IN_PACKSIZE) {
+				_dns_server_http2_send_response(stream, 413, "text/plain", "Payload Too Large", 17);
+				goto close_out;
+			}
+		}
+
 		if (!http2_stream_is_remote_end(stream)) {
 			return;
 		}
@@ -234,7 +250,7 @@ int _dns_server_process_http2(struct dns_server_conn_tls_client *tls_client, str
 	if (ctx == NULL) {
 		struct http2_settings settings;
 		memset(&settings, 0, sizeof(settings));
-		settings.max_concurrent_streams = DNS_SERVER_HTTP2_MAX_CONCURRENT_STREAMS;
+		settings.max_concurrent_streams = dns_conf.http2_max_streams;
 		ctx = http2_ctx_server_new("smartdns-server", _http2_server_bio_read, _http2_server_bio_write, tls_client,
 								   &settings);
 		if (ctx == NULL) {
@@ -273,7 +289,7 @@ int _dns_server_process_http2(struct dns_server_conn_tls_client *tls_client, str
 		struct http2_poll_item poll_items[128];
 		int poll_count = 0;
 		int loop_count = 0;
-		const int MAX_LOOP_COUNT = DNS_SERVER_HTTP2_MAX_CONCURRENT_STREAMS;
+		const int MAX_LOOP_COUNT = DNS_SERVER_HTTP2_MAX_LOOP_COUNT;
 
 		/* Ensure handshake is complete */
 		ret = http2_ctx_handshake(ctx);
@@ -320,7 +336,9 @@ int _dns_server_process_http2(struct dns_server_conn_tls_client *tls_client, str
 						while ((stream = http2_ctx_accept_stream(ctx)) != NULL) {
 							_dns_server_http2_process_stream(tls_client, stream);
 							http2_stream_put(stream);
-							if (++accepted_count >= DNS_SERVER_HTTP2_MAX_CONCURRENT_STREAMS) {
+							accepted_count++;
+							if (dns_conf.http2_max_streams > 0 &&
+								accepted_count >= dns_conf.http2_max_streams) {
 								break;
 							}
 						}
@@ -339,10 +357,14 @@ int _dns_server_process_http2(struct dns_server_conn_tls_client *tls_client, str
 		}
 	}
 
-	/* New h2 connection rejected due to query limit: close after the 429 response is flushed. */
+	/* New h2 connection rejected due to query limit: wait until the 429 response
+	 * has been flushed before closing the connection. */
 	if (tls_client->tcp.head.close_after_send) {
-		_dns_server_client_close(&tls_client->tcp.head);
-		return 0;
+		if (!http2_ctx_want_write(ctx)) {
+			_dns_server_client_close(&tls_client->tcp.head);
+			return 0;
+		}
+		goto update_epoll;
 	}
 
 update_epoll:
