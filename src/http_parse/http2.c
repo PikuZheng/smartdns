@@ -77,6 +77,7 @@ const char *http2_error_to_string(int ret)
 #define HTTP2_RST_STREAM_CLOSED 5
 #define HTTP2_RST_REFUSED_STREAM 7
 #define HTTP2_RST_COMPRESSION_ERROR 9
+#define HTTP2_RST_ENHANCE_YOUR_CALM 11
 
 /* HTTP/2 Frame Flags */
 #define HTTP2_FLAG_END_STREAM 0x01
@@ -98,7 +99,12 @@ const char *http2_error_to_string(int ret)
 #define HTTP2_DEFAULT_MAX_FRAME_SIZE 16384
 #define HTTP2_FRAME_HEADER_SIZE 9
 #define HTTP2_MAX_HEADER_TABLE_SIZE HPACK_MAX_DYNAMIC_TABLE_SIZE
+/* Cap on the compressed HPACK block buffer. */
 #define HTTP2_MAX_HEADER_BLOCK_SIZE 65536
+/* Maximum decoded header list size (RFC 7540 Section 6.5.2): name length +
+ * value length + 32 octets per field. This is both advertised to the peer and
+ * enforced locally. */
+#define HTTP2_MAX_HEADER_LIST_SIZE 65536
 #define HTTP2_MAX_PENDING_SEND_BODY (1024 * 1024)
 #define HTTP2_INITIAL_HEADER_TABLE_SIZE 4096 /* RFC 7540 Section 6.5.2 */
 #define HTTP2_CONNECTION_PREFACE "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
@@ -124,6 +130,8 @@ struct http2_stream {
 	/* Headers using hashmap like http_head */
 	struct http_head_fields header_list;
 	DECLARE_HASHTABLE(header_map, 4);
+	size_t header_list_size;   /* Decoded header list bytes, RFC 7540 Section 6.5.2 */
+	int header_list_limit_exceeded;
 
 	uint8_t *body_buffer;
 	int body_buffer_size;
@@ -232,6 +240,7 @@ static int http2_send_rst_stream(struct http2_ctx *ctx, uint32_t stream_id, uint
 static void _http2_free_headers(struct http2_stream *stream);
 static struct http2_stream *_http2_find_stream(struct http2_ctx *ctx, uint32_t stream_id);
 static int _http2_stream_add_header(struct http2_stream *stream, const char *name, const char *value);
+static int _http2_stream_add_header_limited(struct http2_stream *stream, const char *name, const char *value);
 
 /* Utility functions */
 static int _http2_is_local_stream_id(struct http2_ctx *ctx, uint32_t stream_id)
@@ -319,9 +328,9 @@ static int _http2_append_header_block(struct http2_ctx *ctx, const uint8_t *data
 		return -1;
 	}
 
-	/* Local resource-protection limit (advertised to the peer via
-	 * SETTINGS_MAX_HEADER_LIST_SIZE): reject header blocks that would exceed
-	 * HTTP2_MAX_HEADER_BLOCK_SIZE, guarding against decompression/header DoS. */
+	/* Local resource-protection limit on the compressed HPACK block buffer.
+	 * This is independent of SETTINGS_MAX_HEADER_LIST_SIZE, whose value is
+	 * defined over the uncompressed header list (RFC 7540 Section 6.5.2). */
 	if (ctx->header_block_len > HTTP2_MAX_HEADER_BLOCK_SIZE - len) {
 		return -1;
 	}
@@ -363,7 +372,7 @@ static int _http2_on_header(void *ctx, const char *name, const char *value)
 	if (!stream) {
 		return -1;
 	}
-	return _http2_stream_add_header(stream, name, value);
+	return _http2_stream_add_header_limited(stream, name, value);
 }
 
 static void _http2_free_headers(struct http2_stream *stream)
@@ -379,15 +388,39 @@ static void _http2_free_headers(struct http2_stream *stream)
 	}
 
 	hash_init(stream->header_map);
+	stream->header_list_size = 0;
+	stream->header_list_limit_exceeded = 0;
 }
 
-static int _http2_stream_add_header(struct http2_stream *stream, const char *name, const char *value)
+static int _http2_stream_add_header_internal(struct http2_stream *stream, const char *name, const char *value,
+											 int enforce_limit)
 {
 	uint32_t key = 0;
 	struct http_head_fields *fields = NULL;
+	size_t name_len = 0;
+	size_t value_len = 0;
+	size_t header_size = 0;
 
 	if (name == NULL || value == NULL) {
 		return -1;
+	}
+
+	if (enforce_limit) {
+		if (stream->header_list_limit_exceeded) {
+			return 0;
+		}
+		name_len = strlen(name);
+		value_len = strlen(value);
+		if (value_len > SIZE_MAX - 32 || name_len > SIZE_MAX - value_len - 32) {
+			stream->header_list_limit_exceeded = 1;
+			return 0;
+		}
+		header_size = name_len + value_len + 32;
+		if (stream->header_list_size > (size_t)HTTP2_MAX_HEADER_LIST_SIZE ||
+			header_size > (size_t)HTTP2_MAX_HEADER_LIST_SIZE - stream->header_list_size) {
+			stream->header_list_limit_exceeded = 1;
+			return 0;
+		}
 	}
 
 	fields = zalloc(1, sizeof(*fields));
@@ -407,8 +440,21 @@ static int _http2_stream_add_header(struct http2_stream *stream, const char *nam
 	list_add_tail(&fields->list, &stream->header_list.list);
 	key = hash_string_case(name);
 	hash_add(stream->header_map, &fields->node, key);
+	if (enforce_limit) {
+		stream->header_list_size += header_size;
+	}
 
 	return 0;
+}
+
+static int _http2_stream_add_header(struct http2_stream *stream, const char *name, const char *value)
+{
+	return _http2_stream_add_header_internal(stream, name, value, 0);
+}
+
+static int _http2_stream_add_header_limited(struct http2_stream *stream, const char *name, const char *value)
+{
+	return _http2_stream_add_header_internal(stream, name, value, 1);
 }
 
 static const char *_http2_stream_get_header_value(struct http2_stream *stream, const char *name)
@@ -688,11 +734,11 @@ static int _http2_send_settings(struct http2_ctx *ctx, int ack)
 		write_uint32(frame + offset + 2, HTTP2_DEFAULT_MAX_FRAME_SIZE);
 		offset += 6;
 
-		/* SETTINGS_MAX_HEADER_LIST_SIZE: advertise the local resource limit so the
-		 * peer can avoid sending header blocks larger than we are prepared to accept
-		 * (HTTP2_MAX_HEADER_BLOCK_SIZE, see _http2_append_header_block). */
+		/* SETTINGS_MAX_HEADER_LIST_SIZE: maximum uncompressed header list size
+		 * accepted from the peer (RFC 7540 Section 6.5.2). The same value is
+		 * enforced locally while adding decoded headers to a stream. */
 		write_uint32(frame + offset, (HTTP2_SETTINGS_MAX_HEADER_LIST_SIZE << 16) | 0);
-		write_uint32(frame + offset + 2, HTTP2_MAX_HEADER_BLOCK_SIZE);
+		write_uint32(frame + offset + 2, HTTP2_MAX_HEADER_LIST_SIZE);
 		offset += 6;
 
 		if (ctx->settings.max_concurrent_streams > 0) {
@@ -1570,6 +1616,13 @@ static int _http2_process_headers_frame(struct http2_ctx *ctx, int stream_id, co
 
 	_http2_clear_continuation(ctx);
 
+	if (!refuse_stream && stream && stream->header_list_limit_exceeded) {
+		http2_send_rst_stream(ctx, stream_id, HTTP2_RST_ENHANCE_YOUR_CALM);
+		_http2_free_headers(stream);
+		_http2_mark_stream_reset(stream);
+		return 0;
+	}
+
 	if (refuse_stream) {
 		http2_send_rst_stream(ctx, stream_id, HTTP2_RST_REFUSED_STREAM);
 		return 0;
@@ -2150,7 +2203,7 @@ static void _http2_ctx_init_common(struct http2_ctx *ctx, const struct http2_ctx
 	ctx->recv_conn_window_size = HTTP2_DEFAULT_WINDOW_SIZE;
 	ctx->peer_max_frame_size = HTTP2_DEFAULT_MAX_FRAME_SIZE;
 	ctx->local_max_frame_size = HTTP2_DEFAULT_MAX_FRAME_SIZE;
-	ctx->peer_max_header_list_size = HTTP2_MAX_HEADER_BLOCK_SIZE;
+	ctx->peer_max_header_list_size = HTTP2_MAX_HEADER_LIST_SIZE;
 	ctx->send_initial_window_size = HTTP2_DEFAULT_WINDOW_SIZE;
 	ctx->recv_initial_window_size = HTTP2_DEFAULT_WINDOW_SIZE;
 	ctx->send_stall_timeout = params->settings ? params->settings->send_stall_timeout : 0;
