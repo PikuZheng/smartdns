@@ -94,6 +94,11 @@ const char *http2_error_to_string(int ret)
 #define HTTP2_SETTINGS_MAX_FRAME_SIZE 0x05
 #define HTTP2_SETTINGS_MAX_HEADER_LIST_SIZE 0x06
 
+/* Incoming non-ACK SETTINGS rate limit: 10 frames/s with a burst of 20. */
+#define HTTP2_SETTINGS_RATE_PER_SEC 10
+#define HTTP2_SETTINGS_BURST 20
+#define HTTP2_SETTINGS_TOKEN_SCALE 1000
+
 /* Default values */
 #define HTTP2_DEFAULT_WINDOW_SIZE 65535
 #define HTTP2_DEFAULT_MAX_FRAME_SIZE 16384
@@ -173,6 +178,8 @@ struct http2_ctx {
 	int io_closed; /* set by http2_ctx_disconnect, no more bio calls */
 	int handshake_complete;
 	int settings_received;
+	uint32_t settings_tokens;       /* Token bucket for incoming non-ACK SETTINGS, scaled by 1000. */
+	uint64_t settings_refill_ms;    /* Monotonic timestamp of last token refill. */
 	int preface_received; /* Server: has received client preface */
 	uint32_t next_stream_id;
 	uint32_t max_local_stream_id_seen;
@@ -243,6 +250,46 @@ static int _http2_stream_add_header(struct http2_stream *stream, const char *nam
 static int _http2_stream_add_header_limited(struct http2_stream *stream, const char *name, const char *value);
 
 /* Utility functions */
+static uint64_t _http2_monotonic_ms(void)
+{
+	struct timespec ts;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+		return 0;
+	}
+
+	return (uint64_t)ts.tv_sec * 1000 + (uint64_t)(ts.tv_nsec / 1000000);
+}
+
+static int _http2_settings_rate_limit(struct http2_ctx *ctx)
+{
+	uint64_t now = _http2_monotonic_ms();
+	uint64_t elapsed;
+	uint64_t refill;
+	uint32_t burst = HTTP2_SETTINGS_BURST * HTTP2_SETTINGS_TOKEN_SCALE;
+	uint32_t cost = HTTP2_SETTINGS_TOKEN_SCALE;
+
+	if (now < ctx->settings_refill_ms) {
+		ctx->settings_refill_ms = now;
+	}
+	elapsed = now - ctx->settings_refill_ms;
+	ctx->settings_refill_ms = now;
+
+	/* rate_per_sec * scale per second == rate_per_sec scaled tokens per ms. */
+	refill = elapsed * (uint64_t)HTTP2_SETTINGS_RATE_PER_SEC;
+	if (refill >= (uint64_t)burst - ctx->settings_tokens) {
+		ctx->settings_tokens = burst;
+	} else {
+		ctx->settings_tokens += (uint32_t)refill;
+	}
+
+	if (ctx->settings_tokens < cost) {
+		return -1;
+	}
+	ctx->settings_tokens -= cost;
+	return 0;
+}
+
 static int _http2_is_local_stream_id(struct http2_ctx *ctx, uint32_t stream_id)
 {
 	if (stream_id == 0) {
@@ -1665,14 +1712,31 @@ static int _http2_process_settings_frame(struct http2_ctx *ctx, const uint8_t *d
 		return 0;
 	}
 
+	if (_http2_settings_rate_limit(ctx) < 0) {
+		_http2_send_goaway(ctx, 0, HTTP2_RST_ENHANCE_YOUR_CALM, NULL, 0);
+		ctx->status = HTTP2_ERR_PROTOCOL;
+		return -1;
+	}
+
 	if (len < 0 || len % 6 != 0) {
 		_http2_send_goaway(ctx, 0, HTTP2_RST_PROTOCOL_ERROR, NULL, 0);
 		ctx->status = HTTP2_ERR_PROTOCOL;
 		return -1;
 	}
 
-	/* Process settings */
 	int offset = 0;
+	int have_header_table_size = 0;
+	uint32_t header_table_size = 0;
+	int have_max_concurrent_streams = 0;
+	uint32_t max_concurrent_streams = 0;
+	int have_initial_window_size = 0;
+	uint32_t initial_window_size = 0;
+	int have_max_frame_size = 0;
+	uint32_t max_frame_size = 0;
+	int have_max_header_list_size = 0;
+	uint32_t max_header_list_size = 0;
+
+	/* Merge duplicate settings; the last value wins and is applied once. */
 	while (offset + 6 <= len) {
 		uint16_t id = (data[offset] << 8) | data[offset + 1];
 		uint32_t value = read_uint32(data + offset + 2);
@@ -1683,15 +1747,8 @@ static int _http2_process_settings_frame(struct http2_ctx *ctx, const uint8_t *d
 			if (value > HTTP2_MAX_HEADER_TABLE_SIZE) {
 				value = HTTP2_MAX_HEADER_TABLE_SIZE;
 			}
-			if (value != ctx->encoder.max_dynamic_table_size) {
-				/* Track the shrink so the next header block signals the decoder to
-				 * evict the same entries the encoder evicted (RFC 7541 Section 4.2). */
-				if (value < ctx->encoder.min_dynamic_table_size) {
-					ctx->encoder.min_dynamic_table_size = value;
-				}
-				hpack_resize_dynamic_table(&ctx->encoder, value);
-				ctx->encoder.table_size_update_pending = 1;
-			}
+			header_table_size = value;
+			have_header_table_size = 1;
 			break;
 		case HTTP2_SETTINGS_ENABLE_PUSH:
 			if (value > 1) {
@@ -1706,7 +1763,8 @@ static int _http2_process_settings_frame(struct http2_ctx *ctx, const uint8_t *d
 			}
 			break;
 		case HTTP2_SETTINGS_MAX_CONCURRENT_STREAMS:
-			ctx->peer_max_concurrent_streams = value;
+			max_concurrent_streams = value;
+			have_max_concurrent_streams = 1;
 			break;
 		case HTTP2_SETTINGS_INITIAL_WINDOW_SIZE:
 			if (value > INT_MAX) {
@@ -1714,38 +1772,67 @@ static int _http2_process_settings_frame(struct http2_ctx *ctx, const uint8_t *d
 				ctx->status = HTTP2_ERR_PROTOCOL;
 				return -1;
 			}
-			{
-				int delta = (int)value - ctx->send_initial_window_size;
-				struct http2_stream *stream = NULL;
-				ctx->send_initial_window_size = (int)value;
-				list_for_each_entry(stream, &ctx->streams, node)
-				{
-					if ((delta > 0 && stream->send_window_size > INT_MAX - delta) ||
-						(delta < 0 && stream->send_window_size < INT_MIN - delta)) {
-						_http2_send_goaway(ctx, 0, HTTP2_RST_FLOW_CONTROL_ERROR, NULL, 0);
-						ctx->status = HTTP2_ERR_PROTOCOL;
-						return -1;
-					}
-					stream->send_window_size += delta;
-					_http2_stream_update_stall(ctx, stream);
-					}
-					_http2_ctx_update_conn_stall(ctx);
-					}
-					break;
+			initial_window_size = value;
+			have_initial_window_size = 1;
+			break;
 		case HTTP2_SETTINGS_MAX_FRAME_SIZE:
 			if (value < 16384 || value > 16777215) {
 				_http2_send_goaway(ctx, 0, HTTP2_RST_PROTOCOL_ERROR, NULL, 0);
 				ctx->status = HTTP2_ERR_PROTOCOL;
 				return -1;
 			}
-			ctx->peer_max_frame_size = value;
+			max_frame_size = value;
+			have_max_frame_size = 1;
 			break;
 		case HTTP2_SETTINGS_MAX_HEADER_LIST_SIZE:
-			ctx->peer_max_header_list_size = value;
+			max_header_list_size = value;
+			have_max_header_list_size = 1;
 			break;
 		default:
 			break;
 		}
+	}
+
+	if (have_header_table_size && header_table_size != ctx->encoder.max_dynamic_table_size) {
+		/* Track the shrink so the next header block signals the decoder to
+		 * evict the same entries the encoder evicted (RFC 7541 Section 4.2). */
+		if (header_table_size < ctx->encoder.min_dynamic_table_size) {
+			ctx->encoder.min_dynamic_table_size = header_table_size;
+		}
+		hpack_resize_dynamic_table(&ctx->encoder, header_table_size);
+		ctx->encoder.table_size_update_pending = 1;
+	}
+
+	if (have_max_concurrent_streams) {
+		ctx->peer_max_concurrent_streams = max_concurrent_streams;
+	}
+
+	if (have_initial_window_size) {
+		int delta = (int)initial_window_size - ctx->send_initial_window_size;
+		if (delta != 0) {
+			struct http2_stream *stream = NULL;
+			ctx->send_initial_window_size = (int)initial_window_size;
+			list_for_each_entry(stream, &ctx->streams, node)
+			{
+				if ((delta > 0 && stream->send_window_size > INT_MAX - delta) ||
+					(delta < 0 && stream->send_window_size < INT_MIN - delta)) {
+					_http2_send_goaway(ctx, 0, HTTP2_RST_FLOW_CONTROL_ERROR, NULL, 0);
+					ctx->status = HTTP2_ERR_PROTOCOL;
+					return -1;
+				}
+				stream->send_window_size += delta;
+				_http2_stream_update_stall(ctx, stream);
+			}
+			_http2_ctx_update_conn_stall(ctx);
+		}
+	}
+
+	if (have_max_frame_size) {
+		ctx->peer_max_frame_size = max_frame_size;
+	}
+
+	if (have_max_header_list_size) {
+		ctx->peer_max_header_list_size = max_header_list_size;
 	}
 
 	/* Send SETTINGS ACK */
@@ -2206,6 +2293,8 @@ static void _http2_ctx_init_common(struct http2_ctx *ctx, const struct http2_ctx
 	ctx->peer_max_header_list_size = HTTP2_MAX_HEADER_LIST_SIZE;
 	ctx->send_initial_window_size = HTTP2_DEFAULT_WINDOW_SIZE;
 	ctx->recv_initial_window_size = HTTP2_DEFAULT_WINDOW_SIZE;
+	ctx->settings_tokens = HTTP2_SETTINGS_BURST * HTTP2_SETTINGS_TOKEN_SCALE;
+	ctx->settings_refill_ms = _http2_monotonic_ms();
 	ctx->send_stall_timeout = params->settings ? params->settings->send_stall_timeout : 0;
 	ctx->conn_send_stall_since = 0;
 	ctx->active_local_streams = 0;
