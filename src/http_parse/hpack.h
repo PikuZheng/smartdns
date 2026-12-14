@@ -79,7 +79,8 @@ int hpack_encode_header(struct hpack_context *hpack, const char *name, const cha
  * @param hpack HPACK context
  * @param data Input data
  * @param data_len Input data length
- * @param on_header Callback function for each decoded header
+ * @param on_header Callback function for each decoded header; NULL discards decoded
+ *                  headers while keeping decoder state synchronized
  * @param ctx User context passed to callback
  * @return 0 on success, -1 on error
  */

@@ -313,21 +313,6 @@ static void _http2_clear_continuation(struct http2_ctx *ctx)
 	ctx->continuation_refuse_stream = 0;
 }
 
-static void _http2_init_tmp_stream(struct http2_ctx *ctx, struct http2_stream *stream, uint32_t stream_id)
-{
-	memset(stream, 0, sizeof(*stream));
-	stream->ctx = ctx;
-	stream->stream_id = stream_id;
-	stream->state = HTTP2_STREAM_IDLE;
-	INIT_LIST_HEAD(&stream->header_list.list);
-	hash_init(stream->header_map);
-}
-
-static void _http2_free_tmp_stream(struct http2_stream *stream)
-{
-	_http2_free_headers(stream);
-}
-
 static int _http2_append_header_block(struct http2_ctx *ctx, const uint8_t *data, int len)
 {
 	if (ctx == NULL || len < 0 || (len > 0 && data == NULL)) {
@@ -1460,10 +1445,8 @@ static int _http2_process_data_frame(struct http2_ctx *ctx, int stream_id, const
 static int _http2_process_headers_frame(struct http2_ctx *ctx, int stream_id, const uint8_t *data, int len,
 										uint8_t flags, uint8_t frame_type)
 {
-	struct http2_stream tmp_stream;
 	struct http2_stream *stream = NULL;
 	int refuse_stream = 0;
-	int use_tmp_stream = 0;
 
 	if (stream_id == 0) {
 		_http2_send_goaway(ctx, 0, HTTP2_RST_PROTOCOL_ERROR, NULL, 0);
@@ -1531,9 +1514,7 @@ static int _http2_process_headers_frame(struct http2_ctx *ctx, int stream_id, co
 		}
 
 		if (refuse_stream) {
-			_http2_init_tmp_stream(ctx, &tmp_stream, stream_id);
-			stream = &tmp_stream;
-			use_tmp_stream = 1;
+			/* Decoded for HPACK state only; no stream object is created. */
 		} else {
 			stream = _http2_create_stream(ctx, stream_id);
 			if (!stream) {
@@ -1551,7 +1532,7 @@ static int _http2_process_headers_frame(struct http2_ctx *ctx, int stream_id, co
 	}
 
 	/* Clear old headers only if this is a new HEADERS frame */
-	if (frame_type == HTTP2_FRAME_HEADERS) {
+	if (frame_type == HTTP2_FRAME_HEADERS && !refuse_stream) {
 		_http2_free_headers(stream);
 	}
 
@@ -1568,25 +1549,21 @@ static int _http2_process_headers_frame(struct http2_ctx *ctx, int stream_id, co
 			ctx->continuation_active = 1;
 			ctx->continuation_refuse_stream = refuse_stream;
 		}
-		if (use_tmp_stream) {
-			_http2_free_tmp_stream(&tmp_stream);
-		}
 		return 0;
 	}
 
 	uint8_t headers_flags = frame_type == HTTP2_FRAME_CONTINUATION ? ctx->continuation_flags : flags;
+	hpack_on_header_fn on_header = refuse_stream ? NULL : _http2_on_header;
+	void *on_header_ctx = refuse_stream ? NULL : stream;
 	if (ctx->header_block_len > 0) {
-		if (hpack_decode_headers(&ctx->decoder, ctx->header_block_buffer, ctx->header_block_len, _http2_on_header,
-								 stream) < 0) {
+		if (hpack_decode_headers(&ctx->decoder, ctx->header_block_buffer, ctx->header_block_len, on_header,
+								 on_header_ctx) < 0) {
 			/* RFC 9113 Section 4.3: an invalid HPACK representation (including a dynamic
 			 * table size update above the advertised limit) is a connection error, so
 			 * signal GOAWAY rather than a stream-local RST_STREAM. */
 			_http2_send_goaway(ctx, 0, HTTP2_RST_COMPRESSION_ERROR, NULL, 0);
 			ctx->status = HTTP2_ERR_PROTOCOL;
 			_http2_clear_continuation(ctx);
-			if (use_tmp_stream) {
-				_http2_free_tmp_stream(&tmp_stream);
-			}
 			return -1;
 		}
 	}
@@ -1595,9 +1572,6 @@ static int _http2_process_headers_frame(struct http2_ctx *ctx, int stream_id, co
 
 	if (refuse_stream) {
 		http2_send_rst_stream(ctx, stream_id, HTTP2_RST_REFUSED_STREAM);
-		if (use_tmp_stream) {
-			_http2_free_tmp_stream(&tmp_stream);
-		}
 		return 0;
 	}
 

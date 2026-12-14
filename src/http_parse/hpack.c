@@ -379,10 +379,12 @@ static int hpack_decode_huffman(const uint8_t *src, size_t src_len, uint8_t *dst
 			pending_bits++;
 
 			if (huffman_decode_tree[node].symbol >= 0) {
-				if (dst_pos >= dst_len) {
+				if (dst && dst_pos >= dst_len) {
 					return -1;
 				}
-				dst[dst_pos++] = (uint8_t)huffman_decode_tree[node].symbol;
+				if (dst) {
+					dst[dst_pos++] = (uint8_t)huffman_decode_tree[node].symbol;
+				}
 				node = 0;
 				partial_code = 0;
 				pending_bits = 0;
@@ -426,6 +428,18 @@ static int hpack_decode_string(const uint8_t *data, size_t data_len, char **str)
 		/* Huffman decoding */
 		size_t decoded_capacity;
 
+		/* Validate the Huffman encoding without materializing the string. */
+		if (str == NULL) {
+			if (string_len > ((size_t)INT_MAX - 1) / 2) {
+				return -1;
+			}
+			int decoded_len = hpack_decode_huffman(data + offset, string_len, NULL, 0);
+			if (decoded_len < 0) {
+				return -1;
+			}
+			return (int)offset;
+		}
+
 		/* Bound the 2x buffer used for decoded output. */
 		if (string_len > ((size_t)INT_MAX - 1) / 2 || string_len > (SIZE_MAX - 1) / 2) {
 			return -1;
@@ -453,6 +467,10 @@ static int hpack_decode_string(const uint8_t *data, size_t data_len, char **str)
 		free(decoded);
 	} else {
 		/* Literal string */
+		if (str == NULL) {
+			return (int)offset;
+		}
+
 		*str = malloc(string_len + 1);
 		if (*str == NULL) {
 			return -1;
@@ -802,8 +820,10 @@ int hpack_decode_headers(struct hpack_context *hpack, const uint8_t *data, int d
 			}
 			offset += ret;
 
-			name = static_name;
-			value = static_value;
+			if (on_header) {
+				name = static_name;
+				value = static_value;
+			}
 			header_field_seen = 1;
 		} else if ((data[offset] & 0x40) != 0) {
 			/* Literal with incremental indexing */
@@ -880,9 +900,12 @@ int hpack_decode_headers(struct hpack_context *hpack, const uint8_t *data, int d
 				if (hpack_get_entry(hpack, index, &static_name, &static_value) < 0) {
 					return -1;
 				}
-				name = static_name;
+				if (on_header) {
+					name = static_name;
+				}
 			} else {
-				ret = hpack_decode_string(data + offset, (size_t)(data_len - offset), &allocated_name);
+				ret = hpack_decode_string(data + offset, (size_t)(data_len - offset),
+										  on_header ? &allocated_name : NULL);
 				if (ret < 0) {
 					return -1;
 				}
@@ -890,7 +913,8 @@ int hpack_decode_headers(struct hpack_context *hpack, const uint8_t *data, int d
 				name = allocated_name;
 			}
 
-			ret = hpack_decode_string(data + offset, (size_t)(data_len - offset), &allocated_value);
+			ret = hpack_decode_string(data + offset, (size_t)(data_len - offset),
+									  on_header ? &allocated_value : NULL);
 			if (ret < 0) {
 				free(allocated_name);
 				return -1;
@@ -900,8 +924,8 @@ int hpack_decode_headers(struct hpack_context *hpack, const uint8_t *data, int d
 			header_field_seen = 1;
 		}
 
-		/* Add header to stream */
-		if (on_header(ctx, name, value) < 0) {
+		/* Add header to stream; NULL callback means state-only decoding. */
+		if (on_header && on_header(ctx, name, value) < 0) {
 			free(allocated_name);
 			free(allocated_value);
 			return -1;
