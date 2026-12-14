@@ -21,6 +21,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <time.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -35,6 +36,9 @@ struct http2_settings {
 	/* Local limit advertised for streams initiated by the peer.
 	 * -1 = use default (8192), 0 = unlimited. */
 	int max_concurrent_streams;
+	/* Seconds to keep pending body data queued while the peer's send window
+	 * is exhausted. 0 disables the timeout. */
+	int send_stall_timeout;
 };
 
 /* Error codes */
@@ -168,6 +172,15 @@ int http2_ctx_want_write(struct http2_ctx *ctx);
  * @return 1 if connection is closed/errored, 0 if still active
  */
 int http2_ctx_is_closed(struct http2_ctx *ctx);
+
+/**
+ * Expire streams/connection whose send is stalled by an exhausted peer window
+ * with body data still queued. Called from the server's periodic tick.
+ * @param ctx HTTP/2 context
+ * @param now Current time
+ * @return 0 if no fatal error, -1 if the connection was closed by this check
+ */
+int http2_ctx_check_send_stall(struct http2_ctx *ctx, time_t now);
 
 /**
  * Stop all I/O on the context: bio_read/bio_write are never called again,

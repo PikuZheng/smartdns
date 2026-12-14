@@ -26,6 +26,7 @@
 #include "server_tls.h"
 
 #include "smartdns/http_parse.h"
+#include "smartdns/http2.h"
 
 #include <errno.h>
 #include <netinet/tcp.h>
@@ -568,6 +569,15 @@ void _dns_server_tcp_idle_check(void)
 		if (conn->type != DNS_CONN_TYPE_TCP_CLIENT && conn->type != DNS_CONN_TYPE_TLS_CLIENT &&
 			conn->type != DNS_CONN_TYPE_HTTPS_CLIENT && conn->type != DNS_CONN_TYPE_HTTP_CLIENT) {
 			continue;
+		}
+
+		if (conn->type == DNS_CONN_TYPE_TLS_CLIENT || conn->type == DNS_CONN_TYPE_HTTPS_CLIENT) {
+			struct dns_server_conn_tls_client *tls_client = (struct dns_server_conn_tls_client *)conn;
+			if (tls_client->http2_ctx != NULL &&
+				http2_ctx_check_send_stall(tls_client->http2_ctx, now) < 0) {
+				_dns_server_client_close(conn);
+				continue;
+			}
 		}
 
 		struct dns_server_conn_tcp_client *tcpclient = (struct dns_server_conn_tcp_client *)conn;

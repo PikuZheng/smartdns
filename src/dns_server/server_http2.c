@@ -251,6 +251,7 @@ int _dns_server_process_http2(struct dns_server_conn_tls_client *tls_client, str
 		struct http2_settings settings;
 		memset(&settings, 0, sizeof(settings));
 		settings.max_concurrent_streams = dns_conf.http2_max_streams;
+		settings.send_stall_timeout = dns_conf.tcp_idle_time;
 		ctx = http2_ctx_server_new("smartdns-server", _http2_server_bio_read, _http2_server_bio_write, tls_client,
 								   &settings);
 		if (ctx == NULL) {
