@@ -124,8 +124,9 @@ struct dns_query_options {
 };
 
 /* query domain */
-int dns_client_query(const char *domain, int qtype, dns_client_callback callback, void *user_ptr,
-					 const char *group_name, struct dns_query_options *options);
+int dns_client_query(const char *domain, const unsigned char *qname, int qname_len, int qtype,
+					 dns_client_callback callback, void *user_ptr, const char *group_name,
+					 struct dns_query_options *options);
 
 void dns_client_exit(void);
 

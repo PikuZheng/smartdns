@@ -1127,6 +1127,6 @@ int dns_cache_foreach(dns_cache_foreach_cb cb, void *userdata)
 
 const char *dns_cache_file_version(void)
 {
-	const char *version = "cache ver 1.3";
+	const char *version = "cache ver 1.4";
 	return version;
 }

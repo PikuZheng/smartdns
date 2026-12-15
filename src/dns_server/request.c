@@ -1362,9 +1362,22 @@ int _dns_server_parser_request(struct dns_request *request, struct dns_packet *p
 			goto errout;
 		}
 
+		int qname_len = dns_get_domain_raw(rrs, request->qname, sizeof(request->qname));
+		if (qname_len < 0) {
+			goto errout;
+		}
+		request->qname_len = qname_len;
+
 		// Only support one question.
 		int case_changed = 0;
 		safe_strncpy_lower(request->domain, domain, sizeof(request->domain), &case_changed);
+		request->qtype = qtype;
+		request->qclass = qclass;
+
+		/* RFC 4343 escape encoder also validates qtype-specific name forms. */
+		if (dns_name_validate(request->domain, qtype) != 0) {
+			goto errout;
+		}
 
 		/* support draft dns0x20 */
 		if (case_changed) {
@@ -1377,11 +1390,9 @@ int _dns_server_parser_request(struct dns_request *request, struct dns_packet *p
 			safe_strncpy(request->original_domain, domain, DNS_MAX_CNAME_LEN);
 			tlog(TLOG_DEBUG, "query %s by origin domain %s", request->domain, request->original_domain);
 		}
-		request->qtype = qtype;
 		break;
 	}
 
-	request->qclass = qclass;
 	if (_dns_server_check_request_supported(request, packet) != 0) {
 		goto errout;
 	}

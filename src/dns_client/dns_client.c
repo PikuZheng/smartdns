@@ -461,8 +461,9 @@ int _dns_client_send_packet(struct dns_query_struct *query, void *packet, int le
 	return 0;
 }
 
-int dns_client_query(const char *domain, int qtype, dns_client_callback callback, void *user_ptr,
-					 const char *group_name, struct dns_query_options *options)
+int dns_client_query(const char *domain, const unsigned char *qname, int qname_len, int qtype,
+					 dns_client_callback callback, void *user_ptr, const char *group_name,
+					 struct dns_query_options *options)
 {
 	struct dns_query_struct *query = NULL;
 	int ret = 0;
@@ -490,6 +491,15 @@ int dns_client_query(const char *domain, int qtype, dns_client_callback callback
 	atomic_set(&query->retry_count, DNS_QUERY_RETRY);
 	hash_init(query->replied_map);
 	safe_strncpy(query->domain, domain, DNS_MAX_CNAME_LEN);
+	if (qname != NULL && qname_len > 0 && qname_len <= (int)sizeof(query->qname)) {
+		memcpy(query->qname, qname, qname_len);
+		query->qname_len = qname_len;
+	} else {
+		query->qname_len = dns_name_unescape(query->domain, query->qname, sizeof(query->qname));
+		if (query->qname_len < 0) {
+			goto errout;
+		}
+	}
 	query->user_ptr = user_ptr;
 	query->callback = callback;
 	query->qtype = qtype;

@@ -300,6 +300,8 @@ struct dns_request {
 
 	/* dns query */
 	char domain[DNS_MAX_CNAME_LEN];
+	unsigned char qname[DNS_MAX_WIRE_NAME_LEN];
+	int qname_len;
 	char *original_domain;
 	dns_type_t qtype;
 	int qclass;

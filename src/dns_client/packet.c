@@ -70,7 +70,12 @@ int _dns_client_setup_server_packet(struct dns_server_info *server_info, struct 
 	}
 
 	/* add question */
-	if (dns_add_domain(packet, query->domain, query->qtype, DNS_C_IN) != 0) {
+	if (query->qname_len > 0) {
+		if (dns_add_domain_raw(packet, query->qname, query->qname_len, query->qtype, DNS_C_IN) != 0) {
+			tlog(TLOG_ERROR, "add raw domain to packet failed.");
+			return -1;
+		}
+	} else if (dns_add_domain(packet, query->domain, query->qtype, DNS_C_IN) != 0) {
 		tlog(TLOG_ERROR, "add domain to packet failed.");
 		return -1;
 	}

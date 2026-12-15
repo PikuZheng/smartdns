@@ -169,94 +169,381 @@ static inline int _dns_left_len(struct dns_context *context)
 	return context->maxsize - (context->ptr - context->data);
 }
 
-static int _dns_get_domain_from_packet(unsigned char *packet, int packet_size, unsigned char **domain_ptr, char *output,
-									   int size)
+static int _dns_need_escape_octet(unsigned char octet)
 {
-	int output_len = 0;
-	int copy_len = 0;
-	int len = 0;
-	unsigned char *ptr = *domain_ptr;
-	int is_compressed = 0;
-	int ptr_jump = 0;
+	/* RFC 4343 section 2.1: escape '.', '\\', 0x00-0x20 and 0x7F-0xFF. */
+	return octet == '.' || octet == '\\' || octet <= 0x20 || octet >= 0x7F;
+}
 
-	/*[len]string[len]string...[0]0 */
+static int _dns_append_escaped_octet(char *output, int *output_len, int output_size, unsigned char octet)
+{
+	if (_dns_need_escape_octet(octet)) {
+		if (*output_len + 4 >= output_size) {
+			return -1;
+		}
+
+		output[(*output_len)++] = '\\';
+		output[(*output_len)++] = '0' + octet / 100;
+		output[(*output_len)++] = '0' + (octet / 10) % 10;
+		output[(*output_len)++] = '0' + octet % 10;
+	} else {
+		if (*output_len + 1 >= output_size) {
+			return -1;
+		}
+
+		output[(*output_len)++] = (char)octet;
+	}
+
+	output[*output_len] = '\0';
+	return 0;
+}
+
+static int _dns_is_digit(char c)
+{
+	return c >= '0' && c <= '9';
+}
+
+static int _dns_unescape_next(const char **domain_ptr, unsigned char *octet)
+{
+	const char *ptr = *domain_ptr;
+
+	if (*ptr == '\0') {
+		return -1;
+	}
+
+	if (*ptr != '\\') {
+		*octet = (unsigned char)*ptr++;
+		*domain_ptr = ptr;
+		return 0;
+	}
+
+	ptr++;
+	if (*ptr == '\0') {
+		return -1;
+	}
+
+	if (_dns_is_digit(*ptr)) {
+		int value = 0;
+		int i = 0;
+
+		for (i = 0; i < 3; i++) {
+			if (!_dns_is_digit(ptr[i])) {
+				return -1;
+			}
+			value = value * 10 + (ptr[i] - '0');
+		}
+
+		if (value > 255) {
+			return -1;
+		}
+
+		*octet = (unsigned char)value;
+		ptr += 3;
+		*domain_ptr = ptr;
+		return 0;
+	}
+
+	/* RFC 4343 also allows '\.' and '\\'. */
+	if (*ptr == '.' || *ptr == '\\') {
+		*octet = (unsigned char)*ptr++;
+		*domain_ptr = ptr;
+		return 0;
+	}
+
+	/* A backslash followed by one or two digits is undefined. */
+	return -1;
+}
+
+int dns_name_escape(const unsigned char *wire, int wire_len, char *output, int output_size, int fold_case)
+{
+	int pos = 0;
+	int output_len = 0;
+	int label_index = 0;
+
+	if (wire == NULL || output == NULL || output_size <= 0 || wire_len < 1 || wire_len > DNS_MAX_WIRE_NAME_LEN ||
+		wire[wire_len - 1] != 0) {
+		return -1;
+	}
+
+	output[0] = '\0';
+
+	while (pos < wire_len) {
+		int label_len = wire[pos++];
+		int i = 0;
+
+		if (label_len == 0) {
+			break;
+		}
+
+		if (label_len > 63 || pos + label_len > wire_len) {
+			return -1;
+		}
+
+		if (label_index > 0) {
+			if (output_len + 1 >= output_size) {
+				return -1;
+			}
+			output[output_len++] = '.';
+			output[output_len] = '\0';
+		}
+
+		for (i = 0; i < label_len; i++) {
+			unsigned char octet = wire[pos + i];
+			if (fold_case && octet >= 'A' && octet <= 'Z') {
+				octet += 'a' - 'A';
+			}
+			if (_dns_append_escaped_octet(output, &output_len, output_size, octet) != 0) {
+				return -1;
+			}
+		}
+
+		pos += label_len;
+		label_index++;
+	}
+
+	if (pos != wire_len) {
+		return -1;
+	}
+
+	output[output_len] = '\0';
+	return 0;
+}
+
+int dns_name_unescape(const char *domain, unsigned char *wire, int wire_size)
+{
+	const char *ptr = domain;
+	unsigned char *label_len_ptr = NULL;
+	int label_len = 0;
+	int wire_len = 0;
+
+	if (domain == NULL || wire == NULL || wire_size < 1) {
+		return -1;
+	}
+
+	if (*domain == '\0') {
+		wire[0] = 0;
+		return 1;
+	}
+
+	label_len_ptr = wire + wire_len++;
+
+	while (*ptr != '\0') {
+		unsigned char octet = 0;
+
+		if (*ptr == '.') {
+			if (label_len == 0) {
+				return -1;
+			}
+			*label_len_ptr = (unsigned char)label_len;
+			ptr++;
+			if (*ptr == '\0') {
+				break;
+			}
+			if (wire_len >= wire_size) {
+				return -1;
+			}
+			label_len_ptr = wire + wire_len++;
+			label_len = 0;
+			continue;
+		}
+
+		if (_dns_unescape_next(&ptr, &octet) != 0 || label_len >= 63 || wire_len >= wire_size) {
+			return -1;
+		}
+
+		wire[wire_len++] = octet;
+		label_len++;
+	}
+
+	*label_len_ptr = (unsigned char)label_len;
+	if (wire_len >= wire_size) {
+		return -1;
+	}
+	wire[wire_len++] = 0;
+	if (wire_len > DNS_MAX_WIRE_NAME_LEN) {
+		return -1;
+	}
+
+	return wire_len;
+}
+
+static int _dns_label_equal(const unsigned char *label, int label_len, const char *text)
+{
+	int i = 0;
+
+	if ((int)strlen(text) != label_len) {
+		return 0;
+	}
+
+	for (i = 0; i < label_len; i++) {
+		unsigned char c = (unsigned char)text[i];
+		if (c >= 'A' && c <= 'Z') {
+			c += 'a' - 'A';
+		}
+		if (label[i] != c) {
+			return 0;
+		}
+	}
+
+	return 1;
+}
+
+static int _dns_is_hex_nibble(unsigned char octet)
+{
+	return (octet >= '0' && octet <= '9') || (octet >= 'a' && octet <= 'f') || (octet >= 'A' && octet <= 'F');
+}
+
+static int _dns_is_decimal_octet(const unsigned char *label, int label_len)
+{
+	int value = 0;
+	int i = 0;
+
+	if (label_len < 1 || label_len > 3) {
+		return 0;
+	}
+
+	for (i = 0; i < label_len; i++) {
+		if (label[i] < '0' || label[i] > '9') {
+			return 0;
+		}
+		value = value * 10 + (label[i] - '0');
+	}
+
+	return value <= 255;
+}
+
+int dns_name_validate(const char *domain, int qtype)
+{
+	unsigned char wire[DNS_MAX_WIRE_NAME_LEN];
+	const unsigned char *labels[128];
+	int label_lens[128];
+	int label_count = 0;
+	int pos = 0;
+	int wire_len = dns_name_unescape(domain, wire, sizeof(wire));
+
+	if (wire_len < 1 || qtype != DNS_T_PTR) {
+		return wire_len < 1 ? -1 : 0;
+	}
+
+	while (pos < wire_len) {
+		int label_len = wire[pos++];
+		if (label_len == 0) {
+			break;
+		}
+		if (label_len > 63 || pos + label_len > wire_len || label_count >= (int)(sizeof(labels) / sizeof(labels[0]))) {
+			return -1;
+		}
+		labels[label_count] = wire + pos;
+		label_lens[label_count] = label_len;
+		label_count++;
+		pos += label_len;
+	}
+
+	if (pos != wire_len || label_count < 3) {
+		return -1;
+	}
+
+	if (!_dns_label_equal(labels[label_count - 1], label_lens[label_count - 1], "arpa")) {
+		return 0;
+	}
+
+	if (_dns_label_equal(labels[label_count - 2], label_lens[label_count - 2], "ip6")) {
+		int i = 0;
+		if (label_count != 34) {
+			return -1;
+		}
+		for (i = 0; i < 32; i++) {
+			if (label_lens[i] != 1 || !_dns_is_hex_nibble(labels[i][0])) {
+				return -1;
+			}
+		}
+	} else if (_dns_label_equal(labels[label_count - 2], label_lens[label_count - 2], "in-addr")) {
+		int i = 0;
+		if (label_count != 6) {
+			return -1;
+		}
+		for (i = 0; i < 4; i++) {
+			if (!_dns_is_decimal_octet(labels[i], label_lens[i])) {
+				return -1;
+			}
+		}
+	}
+
+	return 0;
+}
+
+static int _dns_copy_wire_name(unsigned char *packet, int packet_size, unsigned char **domain_ptr, unsigned char *wire,
+							   int wire_size)
+{
+	unsigned char *ptr = *domain_ptr;
+	unsigned char *packet_end = packet + packet_size;
+	int wire_len = 0;
+	int ptr_jump = 0;
+	int is_compressed = 0;
+
 	while (1) {
-		if (ptr >= packet + packet_size || ptr < packet || output_len >= size - 1 || ptr_jump > 32) {
+		int len = 0;
+
+		if (ptr >= packet_end || ptr < packet || wire_len > DNS_MAX_WIRE_NAME_LEN || ptr_jump > 32) {
 			return -1;
 		}
 
 		len = *ptr;
 		if (len == 0) {
-			*output = 0;
+			if (wire_len + 1 > wire_size) {
+				return -1;
+			}
+			wire[wire_len++] = 0;
 			ptr++;
 			break;
 		}
 
-		/* compressed domain */
 		if (len >= 0xC0) {
-			if ((ptr + 2) > (packet + packet_size)) {
+			if (ptr + 2 > packet_end) {
 				return -1;
 			}
-			/*
-			0  1  2  3  4  5  6  7  8  9  A  B  C  D  E  F
-			+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-			| 1  1|                OFFSET                   |
-			+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-			*/
-			/* read offset */
 			len = _dns_read_short(&ptr) & 0x3FFF;
 			if (is_compressed == 0) {
 				*domain_ptr = ptr;
+				is_compressed = 1;
 			}
-
 			ptr = packet + len;
-			if (ptr > packet + packet_size) {
-				tlog(TLOG_DEBUG, "length is not enough %u:%ld, %p, %p", packet_size, (long)(ptr - packet), *domain_ptr,
-					 packet);
+			if (ptr >= packet_end) {
 				return -1;
 			}
-			is_compressed = 1;
 			ptr_jump++;
 			continue;
 		}
 
-		ptr_jump = 0;
-
-		/* change [len] to '.' */
-		if (output_len > 0) {
-			*output = '.';
-			output++;
-			output_len += 1;
-		}
-
-		if (ptr > packet + packet_size) {
-			tlog(TLOG_DEBUG, "length is not enough %u:%ld, %p, %p", packet_size, (long)(ptr - packet), *domain_ptr,
-				 packet);
+		if (len > 63 || ptr + 1 + len > packet_end || wire_len + 1 + len > wire_size) {
 			return -1;
 		}
 
-		ptr++;
-		if (output_len < size - 1) {
-			/* copy sub string */
-			copy_len = (len < size - output_len) ? len : size - 1 - output_len;
-			if ((ptr + copy_len) > (packet + packet_size)) {
-				tlog(TLOG_DEBUG, "length is not enough %u:%ld, %p, %p", packet_size, (long)(ptr - packet), *domain_ptr,
-					 packet);
-				return -1;
-			}
-			memcpy(output, ptr, copy_len);
-		}
-
-		ptr += len;
-		output += len;
-		output_len += len;
+		ptr_jump = 0;
+		wire[wire_len++] = (unsigned char)len;
+		memcpy(wire + wire_len, ptr + 1, len);
+		wire_len += len;
+		ptr += 1 + len;
 	}
 
 	if (is_compressed == 0) {
 		*domain_ptr = ptr;
 	}
 
-	return 0;
+	return wire_len;
+}
+
+static int _dns_get_domain_from_packet(unsigned char *packet, int packet_size, unsigned char **domain_ptr, char *output,
+									   int size)
+{
+	unsigned char wire[DNS_MAX_WIRE_NAME_LEN];
+	int wire_len = _dns_copy_wire_name(packet, packet_size, domain_ptr, wire, sizeof(wire));
+
+	if (wire_len < 0) {
+		return -1;
+	}
+
+	return dns_name_escape(wire, wire_len, output, size, 1);
 }
 
 static int _dns_decode_domain(struct dns_context *context, char *output, int size)
@@ -329,59 +616,79 @@ static int _dns_get_domain_offset(struct dns_context *context, const char *domai
 
 static int _dns_encode_domain(struct dns_context *context, const char *domain)
 {
-	int num = 0;
+	const char *ptr = domain;
+	unsigned char *ptr_num = NULL;
+	int label_len = 0;
 	int total_len = 0;
-	unsigned char *ptr_num = context->ptr++;
-	int dict_offset = 0;
+	int dict_offset = -1;
 
-	dict_offset = _dns_get_domain_offset(context, domain);
+	if (domain == NULL || _dns_left_len(context) < 1) {
+		return -1;
+	}
+
+	ptr_num = context->ptr++;
 	total_len++;
 
-	/*[len]string[len]string...[0]0 */
-	while (_dns_left_len(context) > 1 && *domain != 0) {
-		total_len++;
+	/* empty domain is the root label */
+	if (*ptr == '\0') {
+		*ptr_num = 0;
+		return total_len;
+	}
+
+	dict_offset = _dns_get_domain_offset(context, ptr);
+
+	while (1) {
 		if (dict_offset >= 0) {
 			int offset = 0xc000 | dict_offset;
-			if (_dns_left_len(context) < 2) {
+			if (_dns_left_len(context) < 1 || total_len + 1 > DNS_MAX_WIRE_NAME_LEN) {
 				return -1;
 			}
 
 			_dns_write_short(&ptr_num, offset);
 			context->ptr++;
-			ptr_num = NULL;
 			return total_len;
 		}
 
-		if (*domain == '.') {
-			*ptr_num = num;
-			num = 0;
-			ptr_num = context->ptr;
-			domain++;
-			context->ptr++;
-			dict_offset = _dns_get_domain_offset(context, domain);
+		label_len = 0;
+		while (*ptr != '\0' && *ptr != '.') {
+			unsigned char octet = 0;
+
+			if (_dns_unescape_next(&ptr, &octet) != 0 || label_len >= 63 || _dns_left_len(context) < 1 ||
+				total_len + 1 > DNS_MAX_WIRE_NAME_LEN) {
+				return -1;
+			}
+
+			*context->ptr++ = octet;
+			total_len++;
+			label_len++;
+		}
+
+		if (label_len == 0 || _dns_left_len(context) < 1) {
+			return -1;
+		}
+
+		*ptr_num = (unsigned char)label_len;
+
+		if (*ptr == '.') {
+			ptr++;
+			if (*ptr == '\0') {
+				*context->ptr++ = 0;
+				total_len++;
+				break;
+			}
+
+			if (_dns_left_len(context) < 1 || total_len + 1 > DNS_MAX_WIRE_NAME_LEN) {
+				return -1;
+			}
+			ptr_num = context->ptr++;
+			total_len++;
+			dict_offset = _dns_get_domain_offset(context, ptr);
 			continue;
 		}
-		*context->ptr = *domain;
-		num++;
-		context->ptr++;
-		domain++;
-	}
 
-	if (_dns_left_len(context) < 1) {
-		return -1;
-	}
-
-	*ptr_num = num;
-
-	if (total_len > 1) {
-		/* if domain is '\0', [domain] is '\0' */
-		*(context->ptr) = 0;
+		*context->ptr++ = 0;
 		total_len++;
-		context->ptr++;
-	}
-
-	if (_dns_left_len(context) <= 0) {
-		return -1;
+		break;
 	}
 
 	return total_len;
@@ -1588,6 +1895,46 @@ int dns_get_domain(struct dns_rrs *rrs, char *domain, int maxsize, int *qtype, i
 
 	_dns_init_context_by_rrs(rrs, &context);
 	return _dns_get_qr_head(&context, domain, maxsize, qtype, qclass);
+}
+
+int dns_add_domain_raw(struct dns_packet *packet, const unsigned char *wire, int wire_len, int qtype, int qclass)
+{
+	int len = 0;
+	int ret = 0;
+	struct dns_context context;
+
+	if (wire == NULL || wire_len < 1 || wire_len > DNS_MAX_WIRE_NAME_LEN || wire[wire_len - 1] != 0) {
+		return -1;
+	}
+
+	ret = _dns_add_rrs_start(packet, &context);
+	if (ret < 0) {
+		return -1;
+	}
+
+	if (_dns_left_len(&context) < wire_len + 4) {
+		return -1;
+	}
+
+	memcpy(context.ptr, wire, wire_len);
+	context.ptr += wire_len;
+	_dns_write_short(&context.ptr, qtype);
+	_dns_write_short(&context.ptr, qclass);
+	len = wire_len + 4;
+
+	return _dns_rr_add_end(packet, DNS_RRS_QD, DNS_T_CNAME, len);
+}
+
+int dns_get_domain_raw(struct dns_rrs *rrs, unsigned char *wire, int wire_size)
+{
+	struct dns_context context;
+
+	if (rrs == NULL || wire == NULL) {
+		return -1;
+	}
+
+	_dns_init_context_by_rrs(rrs, &context);
+	return _dns_copy_wire_name(context.data, context.maxsize, &context.ptr, wire, wire_size);
 }
 
 static int _dns_decode_head(struct dns_context *context)
@@ -3037,71 +3384,89 @@ int dns_encode(unsigned char *data, int size, struct dns_packet *packet)
 	return context.ptr - context.data;
 }
 
-static int _dns_update_domain(struct dns_context *context, const char *domain)
+static int _dns_wire_name_equal(const unsigned char *left, int left_len, const unsigned char *right, int right_len)
 {
-	int len = 0;
-	int ptr_jump = 0;
-	size_t output_len = 0;
-	unsigned char *ptr = context->ptr;
-	unsigned char *packet = context->data;
-	int packet_size = context->maxsize;
-	size_t domain_len = strlen(domain);
-	size_t processed_len = 0;
+	int left_pos = 0;
+	int right_pos = 0;
 
-	while (1) {
-		if (ptr >= packet + packet_size || ptr < packet || ptr_jump > 32 || processed_len > domain_len + 1) {
-			return -1;
-		}
-
-		len = *ptr;
-		if (len == 0) {
-			ptr++;
-			processed_len++;
-			break;
-		}
-
-		/* compressed domain */
-		if (len >= 0xC0) {
-			if ((ptr + 2) > (packet + packet_size)) {
-				return -1;
-			}
-
-			/* read offset */
-			len = _dns_read_short(&ptr) & 0x3FFF;
-			ptr = packet + len;
-			if (ptr > packet + packet_size) {
-				return -1;
-			}
-
-			ptr_jump++;
-			continue;
-		}
-
-		ptr_jump = 0;
-
-		if (output_len > 0) {
-			output_len += 1;
-		}
-
-		if (ptr > packet + packet_size) {
-			return -1;
-		}
-
-		ptr++;
-		/* update domain */
-		memcpy(ptr, domain + processed_len, len);
-		ptr += len;
-		processed_len += len + 1;
-		output_len += len;
+	if (left == NULL || right == NULL || left_len < 1 || right_len < 1 || left_len != right_len) {
+		return 0;
 	}
 
-	if (output_len != domain_len) {
-		tlog(TLOG_DEBUG, "update domain failed, length mismatch. output_len: %zu, domain_len: %zu", output_len,
-			 domain_len);
+	while (left_pos < left_len && right_pos < right_len) {
+		int left_label_len = left[left_pos++];
+		int right_label_len = right[right_pos++];
+		int i = 0;
+
+		if (left_label_len != right_label_len || left_pos + left_label_len > left_len ||
+			right_pos + right_label_len > right_len) {
+			return 0;
+		}
+
+		for (i = 0; i < left_label_len; i++) {
+			unsigned char a = left[left_pos + i];
+			unsigned char b = right[right_pos + i];
+			if (a >= 'A' && a <= 'Z') {
+				a += 'a' - 'A';
+			}
+			if (b >= 'A' && b <= 'Z') {
+				b += 'a' - 'A';
+			}
+			if (a != b) {
+				return 0;
+			}
+		}
+
+		left_pos += left_label_len;
+		right_pos += right_label_len;
+		if (left_label_len == 0) {
+			break;
+		}
+	}
+
+	return left_pos == left_len && right_pos == right_len;
+}
+
+static int _dns_update_domain_wire(struct dns_context *context, const unsigned char *wire, int wire_len)
+{
+	unsigned char current[DNS_MAX_WIRE_NAME_LEN];
+	unsigned char *name_ptr = context->ptr;
+	struct dns_context check_context = *context;
+	int current_len = 0;
+
+	if (wire == NULL || wire_len < 1 || wire_len > DNS_MAX_WIRE_NAME_LEN || wire[wire_len - 1] != 0) {
 		return -1;
 	}
 
+	/* Do not rewrite a compressed name in place; that would overwrite the following data. */
+	if (*name_ptr >= 0xC0) {
+		return -1;
+	}
+
+	current_len = _dns_copy_wire_name(context->data, context->maxsize, &check_context.ptr, current, sizeof(current));
+	if (current_len < 0 || !_dns_wire_name_equal(current, current_len, wire, wire_len)) {
+		return -1;
+	}
+
+	if (name_ptr + wire_len > context->data + context->maxsize) {
+		return -1;
+	}
+
+	memcpy(name_ptr, wire, wire_len);
+	context->ptr = check_context.ptr;
 	return 0;
+}
+
+static int _dns_update_domain(struct dns_context *context, const char *domain)
+{
+	unsigned char wire[DNS_MAX_WIRE_NAME_LEN];
+	int wire_len = dns_name_unescape(domain, wire, sizeof(wire));
+
+	if (wire_len < 0) {
+		return -1;
+	}
+
+	return _dns_update_domain_wire(context, wire, wire_len);
 }
 
 static int _dns_update_rr_domain(struct dns_context *context, unsigned char *rr_start, const char *domain,
@@ -3109,24 +3474,42 @@ static int _dns_update_rr_domain(struct dns_context *context, unsigned char *rr_
 {
 	const char *query_domain = param->query_domain;
 	unsigned char *old_context_ptr = context->ptr;
+	int ret = 0;
 
-	if (param->query_domain == NULL) {
-		return 0;
-	}
-
-	if (strncasecmp(domain, query_domain, DNS_MAX_CNAME_LEN) != 0) {
+	if (param->query_domain == NULL && param->query_qname == NULL) {
 		return 0;
 	}
 
 	context->ptr = rr_start;
-	if (_dns_update_domain(context, query_domain) != 0) {
+	if (param->query_qname != NULL && param->query_qname_len > 0) {
+		unsigned char current[DNS_MAX_WIRE_NAME_LEN];
+		struct dns_context check_context = *context;
+		int current_len = _dns_copy_wire_name(context->data, context->maxsize, &check_context.ptr, current,
+											  sizeof(current));
+
+		if (current_len < 0 ||
+			!_dns_wire_name_equal(current, current_len, param->query_qname, param->query_qname_len)) {
+			context->ptr = old_context_ptr;
+			return 0;
+		}
+
+		ret = _dns_update_domain_wire(context, param->query_qname, param->query_qname_len);
+	} else {
+		if (query_domain == NULL || strncasecmp(domain, query_domain, DNS_MAX_CNAME_LEN) != 0) {
+			context->ptr = old_context_ptr;
+			return 0;
+		}
+
+		ret = _dns_update_domain(context, query_domain);
+	}
+
+	if (ret != 0) {
 		tlog(TLOG_DEBUG, "update domain failed, %s", domain);
 		context->ptr = old_context_ptr;
 		return -1;
 	}
 
 	context->ptr = old_context_ptr;
-
 	return 0;
 }
 

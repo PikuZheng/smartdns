@@ -26,6 +26,8 @@ extern "C" {
 #define DNS_RR_A_LEN 4
 #define DNS_RR_AAAA_LEN 16
 #define DNS_MAX_CNAME_LEN 256
+#define DNS_MAX_WIRE_NAME_LEN 255
+#define DNS_MAX_ESCAPED_NAME_LEN (DNS_MAX_WIRE_NAME_LEN * 4)
 #define DNS_MAX_OPT_LEN 256
 #define DNS_IN_PACKSIZE (512 * 8)
 #define DNS_PACKSIZE (512 * 16)
@@ -259,6 +261,13 @@ void *dns_get_rr_nested_next(struct dns_rrs *rrs, void *rr_nested, int rr_nested
 int dns_add_domain(struct dns_packet *packet, const char *domain, int qtype, int qclass);
 int dns_get_domain(struct dns_rrs *rrs, char *domain, int maxsize, int *qtype, int *qclass);
 
+/* RFC 4343 binary-safe textual domain names. */
+int dns_name_escape(const unsigned char *wire, int wire_len, char *output, int output_size, int fold_case);
+int dns_name_unescape(const char *domain, unsigned char *wire, int wire_size);
+int dns_name_validate(const char *domain, int qtype);
+int dns_add_domain_raw(struct dns_packet *packet, const unsigned char *wire, int wire_len, int qtype, int qclass);
+int dns_get_domain_raw(struct dns_rrs *rrs, unsigned char *wire, int wire_size);
+
 /*
  * Answers
  */
@@ -354,6 +363,8 @@ struct dns_update_param {
 	int ip_ttl;
 	int cname_ttl;
 	const char *query_domain;
+	const unsigned char *query_qname;
+	int query_qname_len;
 };
 
 int dns_packet_update(unsigned char *data, int size, struct dns_update_param *param);

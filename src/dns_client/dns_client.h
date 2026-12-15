@@ -267,6 +267,8 @@ struct dns_query_struct {
 
 	/* query id, hash key sid + domain*/
 	char domain[DNS_MAX_CNAME_LEN];
+	unsigned char qname[DNS_MAX_WIRE_NAME_LEN];
+	int qname_len;
 	unsigned short sid;
 	struct hlist_node domain_node;
 

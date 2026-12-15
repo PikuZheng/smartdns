@@ -377,8 +377,12 @@ int _dns_server_do_query(struct dns_request *request, int skip_notify_event)
 	// Get reference for DNS query
 	request->request_wait++;
 	_dns_server_request_get(request);
-	if (dns_client_query(request_domain, request->qtype, dns_server_resolve_callback, request, server_group_name,
-						 &options) != 0) {
+	const unsigned char *query_qname = request->qname;
+	if (request_domain != request->domain && strcmp(request_domain, request->domain) != 0) {
+		query_qname = NULL;
+	}
+	if (dns_client_query(request_domain, query_qname, query_qname == NULL ? 0 : request->qname_len, request->qtype,
+						 dns_server_resolve_callback, request, server_group_name, &options) != 0) {
 		request->request_wait--;
 		_dns_server_request_release(request);
 		tlog(TLOG_DEBUG, "send dns request failed.");

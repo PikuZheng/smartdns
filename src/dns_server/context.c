@@ -421,6 +421,18 @@ static int _dns_add_rrs(struct dns_server_post_context *context)
 	return ret;
 }
 
+static int _dns_setup_question(struct dns_server_post_context *context)
+{
+	struct dns_request *request = context->request;
+
+	if (request->qname_len > 0) {
+		return dns_add_domain_raw(context->packet, request->qname, request->qname_len, context->qtype,
+								  request->qclass);
+	}
+
+	return dns_add_domain(context->packet, request->domain, context->qtype, request->qclass);
+}
+
 static int _dns_setup_dns_packet(struct dns_server_post_context *context)
 {
 	struct dns_head head;
@@ -448,7 +460,7 @@ static int _dns_setup_dns_packet(struct dns_server_post_context *context)
 	}
 
 	/* add request domain */
-	ret = dns_add_domain(context->packet, request->domain, context->qtype, request->qclass);
+	ret = _dns_setup_question(context);
 	if (ret != 0) {
 		return -1;
 	}
@@ -486,7 +498,7 @@ static int _dns_setup_truncated_dns_packet(struct dns_server_post_context *conte
 		return 0;
 	}
 
-	return dns_add_domain(context->packet, request->domain, context->qtype, request->qclass);
+	return _dns_setup_question(context);
 }
 
 static int _dns_setup_dns_raw_packet(struct dns_server_post_context *context)
@@ -838,10 +850,13 @@ static int _dns_request_update_id_ttl_domain(struct dns_server_post_context *con
 	}
 
 	struct dns_update_param param;
+	memset(&param, 0, sizeof(param));
 	param.id = request->id;
 	param.cname_ttl = ttl;
 	param.ip_ttl = ttl;
 	param.query_domain = request->original_domain;
+	param.query_qname = request->qname;
+	param.query_qname_len = request->qname_len;
 	if (dns_packet_update(context->inpacket, context->inpacket_len, &param) != 0) {
 		tlog(TLOG_DEBUG, "update packet info failed.");
 	}
