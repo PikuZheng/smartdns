@@ -1207,6 +1207,7 @@ static int _http2_stream_queue_send_body(struct http2_stream *stream, const uint
 		_http2_stream_clear_pending_send(stream);
 		http2_send_rst_stream(ctx, stream->stream_id, HTTP2_RST_FLOW_CONTROL_ERROR);
 		stream->state = HTTP2_STREAM_CLOSED;
+		_http2_remove_stream(stream, 1);
 		errno = ENOBUFS;
 		return -1;
 	}
@@ -1221,6 +1222,7 @@ static int _http2_stream_queue_send_body(struct http2_stream *stream, const uint
 			http2_send_rst_stream(ctx, stream->stream_id, HTTP2_RST_FLOW_CONTROL_ERROR);
 			stream->state = HTTP2_STREAM_CLOSED;
 		}
+		_http2_remove_stream(stream, 1);
 		errno = ENOBUFS;
 		return -1;
 	}
