@@ -563,18 +563,30 @@ out:
 	return ret;
 }
 
+int dns_cache_clamp_to_int(int64_t value)
+{
+	if (value > INT_MAX) {
+		return INT_MAX;
+	}
+	if (value < INT_MIN) {
+		return INT_MIN;
+	}
+
+	return (int)value;
+}
+
 int dns_cache_get_ttl(struct dns_cache *dns_cache)
 {
 	time_t now = 0;
-	int ttl = 0;
+	int64_t ttl = 0;
 	time(&now);
 
-	ttl = dns_cache->info.insert_time + dns_cache->info.ttl - now;
-	if (ttl < 0) {
+	ttl = (int64_t)dns_cache->info.insert_time + (int64_t)dns_cache->info.ttl - (int64_t)now;
+	if (ttl <= 0) {
 		return 0;
 	}
 
-	return ttl;
+	return dns_cache_clamp_to_int(ttl);
 }
 
 struct dns_cache_data *dns_cache_get_data(struct dns_cache *dns_cache)
@@ -691,23 +703,26 @@ static int _dns_cache_read_to_cache(struct dns_cache_record *cache_record, struc
 	struct list_head *head = NULL;
 	head = &dns_cache_head.cache_list;
 	struct dns_cache_info *info = &cache_record->info;
-	int expired_time = 0;
+	int64_t expired_time = 0;
 
 	time_t now = time(NULL);
 	if (now < info->replace_time) {
 		info->replace_time = now;
 	}
 
-	int passed_time = now - info->replace_time;
-	int timeout = info->timeout - passed_time;
+	int64_t passed_time = (int64_t)now - (int64_t)info->replace_time;
+	if (passed_time < 0) {
+		passed_time = 0;
+	}
+	int64_t timeout = (int64_t)info->timeout - passed_time;
 
 	struct dns_conf_group *rule_group = dns_server_get_rule_group(info->dns_group_name);
 
-	int serve_expired = rule_group->dns_serve_expired ? rule_group->dns_serve_expired_ttl : 0;
+	int64_t serve_expired = rule_group->dns_serve_expired ? rule_group->dns_serve_expired_ttl : 0;
 	if (info->insert_time > now) {
 		info->insert_time = now;
 	}
-	if (now - info->insert_time >= (time_t)info->ttl + serve_expired) {
+	if ((int64_t)now - (int64_t)info->insert_time >= (int64_t)info->ttl + serve_expired) {
 		return 0;
 	}
 
@@ -715,7 +730,7 @@ static int _dns_cache_read_to_cache(struct dns_cache_record *cache_record, struc
 		if (rule_group->dns_serve_expired) {
 			expired_time = rule_group->dns_serve_expired_prefetch_time;
 			if (expired_time == 0) {
-				expired_time = rule_group->dns_serve_expired_ttl / 2;
+				expired_time = (int64_t)rule_group->dns_serve_expired_ttl / 2;
 				if (expired_time == 0 || expired_time > EXPIRED_DOMAIN_PREFETCH_TIME) {
 					expired_time = EXPIRED_DOMAIN_PREFETCH_TIME;
 				}
@@ -725,8 +740,8 @@ static int _dns_cache_read_to_cache(struct dns_cache_record *cache_record, struc
 		}
 	}
 
-	if ((timeout > expired_time + info->ttl) && expired_time > 0) {
-		timeout = expired_time + info->ttl;
+	if ((timeout > expired_time + (int64_t)info->ttl) && expired_time > 0) {
+		timeout = expired_time + (int64_t)info->ttl;
 	}
 
 	if (timeout < DNS_CACHE_READ_TIMEOUT * 2) {
@@ -734,7 +749,7 @@ static int _dns_cache_read_to_cache(struct dns_cache_record *cache_record, struc
 	}
 
 	dns_cache_data_get(cache_data);
-	if (_dns_cache_insert(&cache_record->info, cache_data, head, timeout) != 0) {
+	if (_dns_cache_insert(&cache_record->info, cache_data, head, dns_cache_clamp_to_int(timeout)) != 0) {
 		tlog(TLOG_ERROR, "insert cache data failed.");
 		dns_cache_data_put(cache_data);
 		cache_data = NULL;

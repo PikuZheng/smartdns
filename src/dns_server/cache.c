@@ -28,12 +28,16 @@
 #include <errno.h>
 #include <limits.h>
 #include <signal.h>
+#include <stdint.h>
 #include <string.h>
 #include <sys/wait.h>
 
 int _dns_server_expired_cache_ttl(struct dns_cache *cache, int serve_expired_ttl)
 {
-	return cache->info.insert_time + cache->info.ttl + serve_expired_ttl - time(NULL);
+	int64_t ttl = (int64_t)cache->info.insert_time + (int64_t)cache->info.ttl + (int64_t)serve_expired_ttl -
+				  (int64_t)time(NULL);
+
+	return dns_cache_clamp_to_int(ttl);
 }
 
 static int _dns_cache_is_specify_packet(int qtype)
@@ -55,16 +59,16 @@ static int _dns_cache_is_specify_packet(int qtype)
 
 static int _dns_server_get_cache_timeout(struct dns_request *request, struct dns_cache_key *cache_key, int ttl)
 {
-	int timeout = 0;
+	int64_t timeout = 0;
 	int prefetch_time = 0;
 	int is_serve_expired = request->conf->dns_serve_expired;
 
 	if (request->rcode != DNS_RC_NOERROR) {
-		return ttl + 1;
+		return dns_cache_clamp_to_int((int64_t)ttl + 1);
 	}
 
 	if (request->is_mdns_lookup == 1) {
-		return ttl + 1;
+		return dns_cache_clamp_to_int((int64_t)ttl + 1);
 	}
 
 	if (request->conf->dns_prefetch) {
@@ -87,19 +91,20 @@ static int _dns_server_get_cache_timeout(struct dns_request *request, struct dns
 		if (is_serve_expired) {
 			timeout = request->conf->dns_serve_expired_prefetch_time;
 			if (timeout == 0) {
-				timeout = request->conf->dns_serve_expired_ttl / 2;
+				timeout = (int64_t)request->conf->dns_serve_expired_ttl / 2;
 				if (timeout == 0 || timeout > EXPIRED_DOMAIN_PREFETCH_TIME) {
 					timeout = EXPIRED_DOMAIN_PREFETCH_TIME;
 				}
 			}
 
 			if ((request->prefetch_flags & PREFETCH_FLAGS_EXPIRED) == 0) {
-				timeout += ttl;
+				timeout += (int64_t)ttl;
 			} else if (cache_key != NULL) {
 				struct dns_cache *old_cache = dns_cache_lookup(cache_key);
 				if (old_cache) {
-					time_t next_ttl = _dns_server_expired_cache_ttl(old_cache, request->conf->dns_serve_expired_ttl) -
-									  old_cache->info.ttl + ttl;
+					int64_t next_ttl = (int64_t)_dns_server_expired_cache_ttl(old_cache,
+																			  request->conf->dns_serve_expired_ttl) -
+									  (int64_t)old_cache->info.ttl + (int64_t)ttl;
 					if (next_ttl < timeout) {
 						timeout = next_ttl;
 					}
@@ -107,12 +112,12 @@ static int _dns_server_get_cache_timeout(struct dns_request *request, struct dns
 				}
 			}
 		} else {
-			timeout = ttl - 3;
+			timeout = (int64_t)ttl - 3;
 		}
 	} else {
 		timeout = ttl;
 		if (is_serve_expired) {
-			timeout += request->conf->dns_serve_expired_ttl;
+			timeout += (int64_t)request->conf->dns_serve_expired_ttl;
 		}
 
 		timeout += 3;
@@ -122,7 +127,7 @@ static int _dns_server_get_cache_timeout(struct dns_request *request, struct dns
 		timeout = 1;
 	}
 
-	return timeout;
+	return dns_cache_clamp_to_int(timeout);
 }
 
 int _dns_server_request_update_cache(struct dns_request *request, int speed, dns_type_t qtype,
@@ -254,7 +259,7 @@ int _dns_cache_try_keep_old_cache(struct dns_request *request)
 }
 
 static int _dns_server_process_cache_packet(struct dns_request *request, struct dns_cache_data *data,
-											const struct dns_cache_info *info, time_t ttl)
+											const struct dns_cache_info *info, int64_t ttl)
 {
 	struct dns_server_post_context context;
 	_dns_server_post_context_init(&context, request);
@@ -282,7 +287,7 @@ static int _dns_server_process_cache_packet(struct dns_request *request, struct 
 	context.do_audit = 1;
 	context.do_reply = 1;
 	context.is_cache_reply = 1;
-	context.reply_ttl = ttl > 0 ? ttl : request->conf->dns_serve_expired_reply_ttl;
+	context.reply_ttl = ttl > 0 ? dns_cache_clamp_to_int(ttl) : request->conf->dns_serve_expired_reply_ttl;
 	return _dns_server_reply_passthrough(&context);
 }
 
@@ -293,6 +298,7 @@ int _dns_server_process_cache(struct dns_request *request)
 	struct dns_cache_data *packet = NULL;
 	struct dns_cache_info info;
 	const time_t now = time(NULL);
+	int64_t ttl = 0;
 	int ret = -1;
 
 	if (request->no_cache || request->has_ecs || _dns_server_has_bind_flag(request, BIND_FLAG_NO_CACHE) == 0) {
@@ -313,8 +319,10 @@ int _dns_server_process_cache(struct dns_request *request)
 	packet = dns_cache_get_snapshot(dns_cache, &info);
 	int serve_expired = request->no_serve_expired || !request->conf->dns_serve_expired ?
 		0 : request->conf->dns_serve_expired_ttl;
-	time_t ttl = packet != NULL ? info.insert_time + info.ttl - now : 0;
-	if (packet == NULL || ttl + serve_expired <= 0) {
+	if (packet != NULL) {
+		ttl = (int64_t)info.insert_time + (int64_t)info.ttl - (int64_t)now;
+	}
+	if (packet == NULL || ttl + (int64_t)serve_expired <= 0) {
 		goto out;
 	}
 
@@ -352,17 +360,18 @@ int _dns_server_process_cache(struct dns_request *request)
 			dns_cache_get_snapshot(dualstack_dns_cache, &dualstack_info) : NULL;
 		if (dualstack_packet != NULL) {
 			dns_cache_data_put(dualstack_packet);
-			time_t dualstack_ttl = dualstack_info.insert_time + dualstack_info.ttl - now;
-			if (dualstack_info.speed <= 0 || dualstack_ttl + serve_expired <= 0) {
+			int64_t dualstack_ttl = (int64_t)dualstack_info.insert_time + (int64_t)dualstack_info.ttl - (int64_t)now;
+			if (dualstack_info.speed <= 0 || dualstack_ttl + (int64_t)serve_expired <= 0) {
 				goto reply_cache;
 			}
-			if ((dualstack_info.speed + (request->conf->dns_dualstack_ip_selection_threshold * 10)) <
-					info.speed ||
+			if (((int64_t)dualstack_info.speed +
+				 (int64_t)request->conf->dns_dualstack_ip_selection_threshold * 10) < info.speed ||
 				info.speed < 0) {
 				tlog(TLOG_DEBUG, "cache result: %s, qtype: %d, force %s preferred, id: %d, time1: %d, time2: %d",
 					 request->domain, request->qtype, request->qtype == DNS_T_AAAA ? "IPv4" : "IPv6", request->id,
 					 info.speed, dualstack_info.speed);
-				request->ip_ttl = dualstack_ttl > 0 ? dualstack_ttl : request->conf->dns_serve_expired_reply_ttl;
+				request->ip_ttl = dualstack_ttl > 0 ? dns_cache_clamp_to_int(dualstack_ttl) :
+													   request->conf->dns_serve_expired_reply_ttl;
 				ret = _dns_server_reply_SOA(DNS_RC_NOERROR, request);
 				goto out_update_cache;
 			}
@@ -443,7 +452,7 @@ void _dns_server_cache_wait_checkpoint(void)
 		return;
 	}
 
-	time_t remaining = server.cache_save_time + CACHE_CHECKPOINT_TIMEOUT - time(NULL);
+	int64_t remaining = (int64_t)server.cache_save_time + CACHE_CHECKPOINT_TIMEOUT - (int64_t)time(NULL);
 	if (remaining > CACHE_CHECKPOINT_TIMEOUT) {
 		remaining = CACHE_CHECKPOINT_TIMEOUT;
 	}
@@ -476,7 +485,7 @@ void _dns_server_save_cache_to_file(void)
 
 	time(&now);
 	if (server.cache_save_pid > 0 && _dns_server_cache_reap_checkpoint() == 0) {
-		if (now - server.cache_save_time >= CACHE_CHECKPOINT_TIMEOUT) {
+		if ((int64_t)now - (int64_t)server.cache_save_time >= CACHE_CHECKPOINT_TIMEOUT) {
 			kill(server.cache_save_pid, SIGKILL);
 		}
 		return;
@@ -486,7 +495,7 @@ void _dns_server_save_cache_to_file(void)
 		check_time = 120;
 	}
 
-	if (now - check_time < server.cache_save_time) {
+	if ((int64_t)now - (int64_t)check_time < (int64_t)server.cache_save_time) {
 		return;
 	}
 

@@ -26,6 +26,7 @@
 #include "smartdns/lib/hashtable.h"
 #include "smartdns/lib/list.h"
 #include "smartdns/timer.h"
+#include <stdint.h>
 #include <stdlib.h>
 #include <time.h>
 
@@ -165,6 +166,9 @@ int dns_cache_is_visited(struct dns_cache *dns_cache);
 void dns_cache_update(struct dns_cache *dns_cache);
 
 int dns_cache_get_ttl(struct dns_cache *dns_cache);
+
+/* Saturating clamp from int64_t to int, avoiding implementation-defined narrowing. */
+int dns_cache_clamp_to_int(int64_t value);
 
 struct dns_cache_data *dns_cache_get_snapshot(struct dns_cache *cache, struct dns_cache_info *info);
 
