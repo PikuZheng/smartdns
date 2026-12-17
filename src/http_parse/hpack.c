@@ -1092,8 +1092,8 @@ int hpack_decode_headers(struct hpack_context *hpack, const uint8_t *data, int d
 			header_field_seen = 1;
 		}
 
-		/* Add header to stream */
-		if (on_header(ctx, name, value) < 0) {
+		/* Add header to stream; NULL callback means state-only decoding. */
+		if (on_header && on_header(ctx, name, value) < 0) {
 			free(allocated_name);
 			free(allocated_value);
 			return -1;

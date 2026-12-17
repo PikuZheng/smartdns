@@ -338,21 +338,6 @@ static void _http2_clear_continuation(struct http2_ctx *ctx)
 	ctx->continuation_refuse_stream = 0;
 }
 
-static void _http2_init_tmp_stream(struct http2_ctx *ctx, struct http2_stream *stream, uint32_t stream_id)
-{
-	memset(stream, 0, sizeof(*stream));
-	stream->ctx = ctx;
-	stream->stream_id = stream_id;
-	stream->state = HTTP2_STREAM_IDLE;
-	INIT_LIST_HEAD(&stream->header_list.list);
-	hash_init(stream->header_map);
-}
-
-static void _http2_free_tmp_stream(struct http2_stream *stream)
-{
-	_http2_free_headers(stream);
-}
-
 static int _http2_append_header_block(struct http2_ctx *ctx, const uint8_t *data, int len)
 {
 	if (ctx == NULL || len < 0 || (len > 0 && data == NULL)) {
@@ -1516,10 +1501,8 @@ static int _http2_process_data_frame(struct http2_ctx *ctx, int stream_id, const
 static int _http2_process_headers_frame(struct http2_ctx *ctx, int stream_id, const uint8_t *data, int len,
 										uint8_t flags, uint8_t frame_type)
 {
-	struct http2_stream tmp_stream;
 	struct http2_stream *stream = NULL;
 	int refuse_stream = 0;
-	int use_tmp_stream = 0;
 
 	if (stream_id == 0) {
 		_http2_send_goaway(ctx, 0, HTTP2_RST_PROTOCOL_ERROR, NULL, 0);
@@ -1594,9 +1577,15 @@ static int _http2_process_headers_frame(struct http2_ctx *ctx, int stream_id, co
 				ctx->status = HTTP2_ERR_PROTOCOL;
 				return -1;
 			}
-			_http2_init_tmp_stream(ctx, &tmp_stream, stream_id);
-			stream = &tmp_stream;
-			use_tmp_stream = 1;
+			if (frame_type == HTTP2_FRAME_HEADERS) {
+				/* DATA may already be in flight for the refused stream. */
+				if (!_http2_is_local_stream_id(ctx, stream_id) && (uint32_t)stream_id > ctx->max_peer_stream_id_seen) {
+					ctx->max_peer_stream_id_seen = stream_id;
+				}
+				/* Refuse immediately; the remaining header block is decoded below
+				 * only to keep the connection-level HPACK state synchronized. */
+				http2_send_rst_stream(ctx, stream_id, HTTP2_RST_REFUSED_STREAM);
+			}
 		} else {
 			if (frame_type == HTTP2_FRAME_HEADERS) {
 				ctx->consecutive_refused_streams = 0;
@@ -1616,12 +1605,14 @@ static int _http2_process_headers_frame(struct http2_ctx *ctx, int stream_id, co
 	}
 
 	/* Clear old headers only if this is a new HEADERS frame */
-	if (frame_type == HTTP2_FRAME_HEADERS && !stream->headers_received) {
+	if (frame_type == HTTP2_FRAME_HEADERS && stream != NULL && !stream->headers_received) {
 		_http2_free_headers(stream);
 	}
 
 	if (_http2_append_header_block(ctx, data, len) != 0) {
-		http2_send_rst_stream(ctx, stream_id, HTTP2_RST_INTERNAL_ERROR);
+		if (!refuse_stream) {
+			http2_send_rst_stream(ctx, stream_id, HTTP2_RST_INTERNAL_ERROR);
+		}
 		_http2_clear_continuation(ctx);
 		return -1;
 	}
@@ -1633,33 +1624,35 @@ static int _http2_process_headers_frame(struct http2_ctx *ctx, int stream_id, co
 			ctx->continuation_active = 1;
 			ctx->continuation_refuse_stream = refuse_stream;
 		}
-		if (use_tmp_stream) {
-			_http2_free_tmp_stream(&tmp_stream);
-		}
 		return 0;
 	}
 
 	int invalid_trailers = 0;
 	uint8_t headers_flags = frame_type == HTTP2_FRAME_CONTINUATION ? ctx->continuation_flags : flags;
+	hpack_on_header_fn on_header = NULL;
+	void *on_header_ctx = NULL;
+	if (!refuse_stream) {
+		on_header = stream->headers_received ? _http2_on_trailer : _http2_on_header;
+		on_header_ctx = stream->headers_received ? (void *)&invalid_trailers : (void *)stream;
+	}
 	if (ctx->header_block_len > 0) {
 		errno = 0;
-		if (hpack_decode_headers(&ctx->decoder, ctx->header_block_buffer, ctx->header_block_len,
-								 stream->headers_received ? _http2_on_trailer : _http2_on_header,
-								 stream->headers_received ? (void *)&invalid_trailers : (void *)stream) < 0) {
+		if (hpack_decode_headers(&ctx->decoder, ctx->header_block_buffer, ctx->header_block_len, on_header,
+								 on_header_ctx) < 0) {
 			if (errno == E2BIG) {
 				_http2_send_goaway(ctx, ctx->max_peer_stream_id_seen, HTTP2_RST_ENHANCE_YOUR_CALM, NULL, 0);
 				_http2_clear_continuation(ctx);
-				if (use_tmp_stream) {
-					_http2_free_tmp_stream(&tmp_stream);
-				}
+				ctx->status = HTTP2_ERR_PROTOCOL;
+				return -1;
+			}
+			if (refuse_stream) {
+				_http2_send_goaway(ctx, ctx->max_peer_stream_id_seen, HTTP2_RST_COMPRESSION_ERROR, NULL, 0);
+				_http2_clear_continuation(ctx);
 				ctx->status = HTTP2_ERR_PROTOCOL;
 				return -1;
 			}
 			http2_send_rst_stream(ctx, stream_id, HTTP2_RST_COMPRESSION_ERROR);
 			_http2_clear_continuation(ctx);
-			if (use_tmp_stream) {
-				_http2_free_tmp_stream(&tmp_stream);
-			}
 			return -1;
 		}
 	}
@@ -1667,14 +1660,6 @@ static int _http2_process_headers_frame(struct http2_ctx *ctx, int stream_id, co
 	_http2_clear_continuation(ctx);
 
 	if (refuse_stream) {
-		/* DATA may already be in flight for the refused stream. */
-		if (!_http2_is_local_stream_id(ctx, stream_id) && (uint32_t)stream_id > ctx->max_peer_stream_id_seen) {
-			ctx->max_peer_stream_id_seen = stream_id;
-		}
-		http2_send_rst_stream(ctx, stream_id, HTTP2_RST_REFUSED_STREAM);
-		if (use_tmp_stream) {
-			_http2_free_tmp_stream(&tmp_stream);
-		}
 		return 0;
 	}
 
