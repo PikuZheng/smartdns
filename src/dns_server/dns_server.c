@@ -984,11 +984,6 @@ int dns_server_init(void)
 	INIT_LIST_HEAD(&server.request_list);
 	pthread_mutexattr_destroy(&attr);
 
-	pthread_mutex_init(&server.ping_ip_pool.lock, NULL);
-	hash_init(server.ping_ip_pool.map);
-	INIT_LIST_HEAD(&server.ping_ip_pool.expire_list);
-	server.ping_ip_pool.num = 0;
-
 	epollfd = epoll_create1(EPOLL_CLOEXEC);
 	if (epollfd < 0) {
 		tlog(TLOG_ERROR, "create epoll failed, %s\n", strerror(errno));
@@ -1045,7 +1040,6 @@ errout:
 	}
 
 	_dns_server_close_socket();
-	pthread_mutex_destroy(&server.ping_ip_pool.lock);
 	pthread_mutex_destroy(&server.request_list_lock);
 
 	return -1;
@@ -1077,8 +1071,6 @@ void dns_server_exit(void)
 		_dns_server_cache_save(0);
 	}
 	_dns_server_request_remove_all();
-	_dns_server_ping_ip_pool_remove_all();
-	pthread_mutex_destroy(&server.ping_ip_pool.lock);
 	pthread_mutex_destroy(&server.request_list_lock);
 	dns_cache_destroy();
 
