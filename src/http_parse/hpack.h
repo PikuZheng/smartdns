@@ -12,6 +12,10 @@ extern "C" {
  * (RFC 7541 section 4.2, RFC 9113 section 6.5.2). */
 #define HPACK_MAX_DYNAMIC_TABLE_SIZE 65536
 
+/* RFC 7541 section 4.2: the initial maximum table size is 4096 bytes. The
+ * advertised SETTINGS_HEADER_TABLE_SIZE only takes effect once acknowledged. */
+#define HPACK_INITIAL_TABLE_SIZE 4096
+
 /* HPACK dynamic table entry */
 struct hpack_dynamic_entry {
 	char *name;
@@ -24,7 +28,8 @@ struct hpack_dynamic_entry {
 struct hpack_context {
 	struct hpack_dynamic_entry *dynamic_table;
 	size_t dynamic_table_size;
-	size_t max_dynamic_table_size;
+	size_t max_dynamic_table_size;   /* Advertised upper bound; fixed for the lifetime of the context */
+	size_t max_allowed_table_size;   /* Effective limit after SETTINGS negotiation */
 	int entry_count;
 	int defer_eviction;
 };

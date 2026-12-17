@@ -693,7 +693,8 @@ void hpack_init_context(struct hpack_context *hpack)
 {
 	hpack->dynamic_table = NULL;
 	hpack->dynamic_table_size = 0;
-	hpack->max_dynamic_table_size = 65536; /* Default size */
+	hpack->max_dynamic_table_size = HPACK_MAX_DYNAMIC_TABLE_SIZE;
+	hpack->max_allowed_table_size = HPACK_INITIAL_TABLE_SIZE;
 	hpack->entry_count = 0;
 	hpack->defer_eviction = 0;
 }
@@ -733,7 +734,7 @@ static int hpack_add_dynamic_entry(struct hpack_context *hpack, const char *name
 	}
 
 	/* Evict entries if necessary */
-	while (hpack->dynamic_table_size + entry_size > hpack->max_dynamic_table_size && hpack->entry_count > 0) {
+	while (hpack->dynamic_table_size + entry_size > hpack->max_allowed_table_size && hpack->entry_count > 0) {
 		struct hpack_dynamic_entry **tail = &hpack->dynamic_table;
 		for (int i = 1; i < hpack->entry_count; i++) {
 			tail = &(*tail)->next;
@@ -748,7 +749,7 @@ static int hpack_add_dynamic_entry(struct hpack_context *hpack, const char *name
 		}
 	}
 
-	if (entry_size > hpack->max_dynamic_table_size) {
+	if (entry_size > hpack->max_allowed_table_size) {
 		free(name_copy);
 		free(value_copy);
 		return 0;
@@ -943,10 +944,9 @@ int hpack_encode_header(struct hpack_context *hpack, const char *name, const cha
 
 void hpack_resize_dynamic_table(struct hpack_context *hpack, size_t new_size)
 {
-	hpack->max_dynamic_table_size = new_size;
-
-	/* Evict entries if necessary */
-	while (hpack->dynamic_table_size > hpack->max_dynamic_table_size && hpack->dynamic_table) {
+	/* The advertised upper bound does not change; only the effective table size
+	 * negotiated for this connection does. Evict down to the new size. */
+	while (hpack->dynamic_table_size > new_size && hpack->dynamic_table) {
 		struct hpack_dynamic_entry *last = hpack->dynamic_table;
 		struct hpack_dynamic_entry *prev = NULL;
 
@@ -1051,8 +1051,9 @@ int hpack_decode_headers(struct hpack_context *hpack, const uint8_t *data, int d
 				return -1;
 			}
 			offset += ret;
-			/* above the advertised limit is a decoding error, and would let the peer grow the table unbounded */
-			if (new_size > HPACK_MAX_DYNAMIC_TABLE_SIZE) {
+			/* Above the acknowledged SETTINGS_HEADER_TABLE_SIZE this is a decoding
+			 * error; the peer must not grow the table beyond what we allowed. */
+			if (new_size > hpack->max_allowed_table_size) {
 				return -1;
 			}
 			hpack_resize_dynamic_table(hpack, new_size);

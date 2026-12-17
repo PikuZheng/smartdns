@@ -96,9 +96,7 @@ const char *http2_error_to_string(int ret)
 #define HTTP2_DEFAULT_WINDOW_SIZE 65535
 #define HTTP2_DEFAULT_MAX_FRAME_SIZE 16384
 #define HTTP2_FRAME_HEADER_SIZE 9
-#define HTTP2_MAX_HEADER_TABLE_SIZE HPACK_MAX_DYNAMIC_TABLE_SIZE
 #define HTTP2_MAX_HEADER_BLOCK_SIZE 65536
-#define HTTP2_INITIAL_HEADER_TABLE_SIZE 4096 /* RFC 7540 Section 6.5.2 */
 #define HTTP2_CONNECTION_PREFACE "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 #define HTTP2_CONNECTION_PREFACE_LEN 24
 #define HTTP2_MAX_STREAM_ID UINT32_C(0x7fffffff) /* RFC 9113 Section 5.1.1 */
@@ -141,6 +139,7 @@ struct http2_stream {
 	size_t recv_body_accounted;
 	int end_stream_received;
 	int headers_received;
+	int headers_sent; /* A HEADERS frame was actually handed off to the transport */
 	int end_stream_sent;
 	int end_stream_read_handled; /* Flag to track if EOF has been reported to app */
 	int reset_error;
@@ -707,9 +706,9 @@ static int _http2_send_settings(struct http2_ctx *ctx, int ack)
 			offset += 6;
 		}
 
-		/* SETTINGS_HEADER_TABLE_SIZE */
+		/* SETTINGS_HEADER_TABLE_SIZE: the fixed local upper bound we advertise */
 		write_uint32(frame + offset, (HTTP2_SETTINGS_HEADER_TABLE_SIZE << 16) | 0);
-		write_uint32(frame + offset + 2, HTTP2_MAX_HEADER_TABLE_SIZE);
+		write_uint32(frame + offset + 2, (uint32_t)ctx->decoder.max_dynamic_table_size);
 		offset += 6;
 
 		/* SETTINGS_INITIAL_WINDOW_SIZE */
@@ -812,9 +811,9 @@ static int _http2_send_headers_frame(struct http2_ctx *ctx, uint32_t stream_id, 
 	if (ctx->encoder_pending_min_size != SIZE_MAX) {
 		header_block_len =
 			hpack_encode_table_size_update(ctx->encoder_pending_min_size, header_block, header_block_size);
-		if (ctx->encoder_pending_min_size != encoder.max_dynamic_table_size) {
+		if (ctx->encoder_pending_min_size != encoder.max_allowed_table_size) {
 			header_block_len += hpack_encode_table_size_update(
-				encoder.max_dynamic_table_size, header_block + header_block_len, header_block_size - header_block_len);
+				encoder.max_allowed_table_size, header_block + header_block_len, header_block_size - header_block_len);
 		}
 	}
 	int size_update_len = header_block_len;
@@ -1523,6 +1522,8 @@ static int _http2_process_headers_frame(struct http2_ctx *ctx, int stream_id, co
 
 		if (flags & HTTP2_FLAG_PADDED) {
 			if (len < 1) {
+				_http2_send_goaway(ctx, ctx->max_peer_stream_id_seen, HTTP2_RST_PROTOCOL_ERROR, NULL, 0);
+				ctx->status = HTTP2_ERR_PROTOCOL;
 				return -1;
 			}
 			pad_len = data[0];
@@ -1532,6 +1533,8 @@ static int _http2_process_headers_frame(struct http2_ctx *ctx, int stream_id, co
 
 		if (flags & HTTP2_FLAG_PRIORITY) {
 			if (len < 5) {
+				_http2_send_goaway(ctx, ctx->max_peer_stream_id_seen, HTTP2_RST_PROTOCOL_ERROR, NULL, 0);
+				ctx->status = HTTP2_ERR_PROTOCOL;
 				return -1;
 			}
 			data += 5;
@@ -1554,6 +1557,8 @@ static int _http2_process_headers_frame(struct http2_ctx *ctx, int stream_id, co
 	}
 
 	if (len < pad_len) {
+		_http2_send_goaway(ctx, ctx->max_peer_stream_id_seen, HTTP2_RST_PROTOCOL_ERROR, NULL, 0);
+		ctx->status = HTTP2_ERR_PROTOCOL;
 		return -1;
 	}
 	len -= pad_len;
@@ -1647,14 +1652,11 @@ static int _http2_process_headers_frame(struct http2_ctx *ctx, int stream_id, co
 				ctx->status = HTTP2_ERR_PROTOCOL;
 				return -1;
 			}
-			if (refuse_stream) {
-				_http2_send_goaway(ctx, ctx->max_peer_stream_id_seen, HTTP2_RST_COMPRESSION_ERROR, NULL, 0);
-				_http2_clear_continuation(ctx);
-				ctx->status = HTTP2_ERR_PROTOCOL;
-				return -1;
-			}
-			http2_send_rst_stream(ctx, stream_id, HTTP2_RST_COMPRESSION_ERROR);
+			/* A field block decoding error corrupts the connection-level HPACK
+			 * state, so it is always a connection error (RFC 9113 section 4.3). */
+			_http2_send_goaway(ctx, ctx->max_peer_stream_id_seen, HTTP2_RST_COMPRESSION_ERROR, NULL, 0);
 			_http2_clear_continuation(ctx);
+			ctx->status = HTTP2_ERR_PROTOCOL;
 			return -1;
 		}
 	}
@@ -1707,6 +1709,9 @@ static int _http2_process_settings_frame(struct http2_ctx *ctx, const uint8_t *d
 			ctx->status = HTTP2_ERR_PROTOCOL;
 			return -1;
 		}
+		/* The peer acknowledged our SETTINGS_HEADER_TABLE_SIZE. Until now the
+		 * decoder is still bound by the RFC 7541 initial value of 4096. */
+		ctx->decoder.max_allowed_table_size = ctx->decoder.max_dynamic_table_size;
 		return 0;
 	}
 
@@ -1760,8 +1765,8 @@ static int _http2_process_settings_frame(struct http2_ctx *ctx, const uint8_t *d
 
 		switch (id) {
 		case HTTP2_SETTINGS_HEADER_TABLE_SIZE:
-			if (value > HTTP2_MAX_HEADER_TABLE_SIZE) {
-				value = HTTP2_MAX_HEADER_TABLE_SIZE;
+			if (value > ctx->decoder.max_dynamic_table_size) {
+				value = (uint32_t)ctx->decoder.max_dynamic_table_size;
 			}
 			break;
 		case HTTP2_SETTINGS_ENABLE_PUSH:
@@ -1831,10 +1836,11 @@ static int _http2_process_settings_frame(struct http2_ctx *ctx, const uint8_t *d
 
 		switch (id) {
 		case HTTP2_SETTINGS_HEADER_TABLE_SIZE:
-			if (value != ctx->encoder.max_dynamic_table_size) {
+			if (value != ctx->encoder.max_allowed_table_size) {
 				if (value < ctx->encoder_pending_min_size) {
 					ctx->encoder_pending_min_size = value;
 				}
+				ctx->encoder.max_allowed_table_size = value;
 				hpack_resize_dynamic_table(&ctx->encoder, value);
 			}
 			break;
@@ -2130,9 +2136,18 @@ static int _http2_process_frames(struct http2_ctx *ctx)
 				ctx->status = HTTP2_ERR_PROTOCOL;
 				return HTTP2_ERR_PROTOCOL;
 			}
-			/* Close the stream */
+			/* RFC 9113 section 6.4: RST_STREAM for an idle or unknown stream is a
+			 * connection error of type PROTOCOL_ERROR. Frames for already closed
+			 * streams are ignored. */
 			{
 				struct http2_stream *rst_stream = _http2_find_stream(ctx, stream_id);
+				int idle_or_unknown = !rst_stream ? !_http2_stream_id_was_seen(ctx, stream_id) :
+												(rst_stream->state == HTTP2_STREAM_IDLE);
+				if (idle_or_unknown) {
+					_http2_send_goaway(ctx, ctx->max_peer_stream_id_seen, HTTP2_RST_PROTOCOL_ERROR, NULL, 0);
+					ctx->status = HTTP2_ERR_PROTOCOL;
+					return HTTP2_ERR_PROTOCOL;
+				}
 				if (rst_stream && !rst_stream->reset_error) {
 					rst_stream->reset_code = read_uint32(payload);
 					rst_stream->reset_error = ECONNRESET;
@@ -2347,10 +2362,8 @@ static void _http2_ctx_init_common(struct http2_ctx *ctx, const struct http2_ctx
 	hpack_init_context(&ctx->encoder);
 	hpack_init_context(&ctx->decoder);
 
-	/* Per RFC 7540 Section 6.5.2, the initial SETTINGS_HEADER_TABLE_SIZE
-	 * from the peer is 4096 until explicitly updated by the peer's SETTINGS
-	 * frame (processed in _http2_process_settings_frame). */
-	ctx->encoder.max_dynamic_table_size = HTTP2_INITIAL_HEADER_TABLE_SIZE;
+	/* The advertised upper bound is fixed in hpack_init_context(); both effective
+	 * limits start at 4096 and are raised only by SETTINGS negotiation/ACK. */
 	ctx->encoder_pending_min_size = SIZE_MAX;
 
 	hash_init(ctx->stream_map);
@@ -2699,11 +2712,12 @@ void http2_stream_close(struct http2_stream *stream)
 			}
 		}
 
-		/* Mark stream as closed */
+		/* Decide before moving to CLOSED. A stream whose HEADERS were never sent
+		 * is still idle from the peer's point of view; RST_STREAM is forbidden. */
+		int send_rst = ctx->status >= 0 && stream->headers_sent && !stream->reset_error &&
+					   !(stream->end_stream_sent && stream->end_stream_received);
 		stream->state = HTTP2_STREAM_CLOSED;
 		stream->ex_data = NULL;
-		int send_rst =
-			ctx->status >= 0 && !stream->reset_error && !(stream->end_stream_sent && stream->end_stream_received);
 		if (send_rst) {
 			http2_send_rst_stream(ctx, stream->stream_id, 0); /* NO_ERROR */
 		}
@@ -2799,12 +2813,16 @@ int http2_stream_set_request(struct http2_stream *stream, const char *method, co
 	int end_stream = (strcmp(method, "GET") == 0 || strcmp(method, "HEAD") == 0) ? 1 : 0;
 	int ret = _http2_send_headers_frame(ctx, stream->stream_id, stream, end_stream, 1);
 
-	if (end_stream) {
-		stream->end_stream_sent = 1;
-	}
-
-	if (stream->state == HTTP2_STREAM_IDLE) {
-		stream->state = HTTP2_STREAM_OPEN;
+	/* An encoding failure, peer size limit or allocation failure means no HEADERS
+	 * reached the peer: keep the stream idle and do not claim END_STREAM was sent. */
+	if (ret == 0) {
+		stream->headers_sent = 1;
+		if (end_stream) {
+			stream->end_stream_sent = 1;
+		}
+		if (stream->state == HTTP2_STREAM_IDLE) {
+			stream->state = HTTP2_STREAM_OPEN;
+		}
 	}
 
 	pthread_mutex_unlock(&ctx->mutex);
@@ -2845,6 +2863,9 @@ int http2_stream_set_response(struct http2_stream *stream, int status, const str
 
 	/* Send HEADERS frame */
 	int ret = _http2_send_headers_frame(ctx, stream->stream_id, stream, 0, 1);
+	if (ret == 0) {
+		stream->headers_sent = 1;
+	}
 
 	pthread_mutex_unlock(&ctx->mutex);
 	return ret;
