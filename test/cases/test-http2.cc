@@ -908,7 +908,7 @@ class HTTP2DoHClient
 			poll(&pfd, 1, 10);
 
 			int ret = http2_ctx_poll(ctx_, NULL, 0, NULL);
-			if (ret < 0 && ret != HTTP2_ERR_EAGAIN) {
+			if (ret < 0 && ret != HTTP2_ERR_EAGAIN && ret != HTTP2_ERR_EOF) {
 				last_error_ = std::string("http2 poll failed: ") + http2_error_to_string(ret);
 				return false;
 			}
@@ -931,6 +931,12 @@ class HTTP2DoHClient
 			if (http2_stream_is_end(stream)) {
 				*status = http2_stream_get_status(stream);
 				return *status > 0;
+			}
+
+			if (ret == HTTP2_ERR_EOF) {
+				last_error_ = std::string("http2 connection closed before response completed, status=") +
+							  std::to_string(http2_stream_get_status(stream));
+				return false;
 			}
 		}
 

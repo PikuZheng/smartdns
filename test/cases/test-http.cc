@@ -1018,7 +1018,7 @@ log-level error
 	usleep(300000);
 
 	smartdns::Client client;
-	ASSERT_TRUE(client.Query("example.com", 61193)) << client.GetResult();
+	ASSERT_TRUE(client.Query("example.com TXT", 61193)) << client.GetResult();
 	EXPECT_EQ(client.GetStatus(), "NOERROR");
 	ASSERT_GE(client.GetAnswerNum(), 1);
 	EXPECT_EQ(upstream.RequestCount(), 1) << upstream.LastError();

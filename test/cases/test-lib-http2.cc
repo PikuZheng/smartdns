@@ -213,13 +213,20 @@ TEST_F(LIBHTTP2, HpackRejectsOverflowingHuffmanStringLength)
 TEST_F(LIBHTTP2, HpackRejectsDynamicTableSizeAboveLimit)
 {
 	struct hpack_context hpack;
-	const uint8_t at_limit[] = {0x3f, 0xe1, 0xff, 0x03};    /* size update to 65536 */
-	const uint8_t above_limit[] = {0x3f, 0xe2, 0xff, 0x03}; /* size update to 65537 */
+	uint8_t at_limit[8] = {0x20};
+	uint8_t above_limit[8] = {0x20};
 	int count = 0;
+	int at_len = hpack_encode_integer(HPACK_INITIAL_TABLE_SIZE, 5, at_limit, sizeof(at_limit));
+	int above_len = hpack_encode_integer(HPACK_INITIAL_TABLE_SIZE + 1, 5, above_limit, sizeof(above_limit));
+
+	ASSERT_GT(at_len, 0);
+	ASSERT_GT(above_len, 0);
 
 	hpack_init_context(&hpack);
-	EXPECT_EQ(hpack_decode_headers(&hpack, at_limit, sizeof(at_limit), HpackCountHeader, &count), 0);
-	EXPECT_LT(hpack_decode_headers(&hpack, above_limit, sizeof(above_limit), HpackCountHeader, &count), 0);
+	/* max_allowed_table_size is the effective limit before SETTINGS ACK. */
+	EXPECT_EQ(hpack_decode_headers(&hpack, at_limit, at_len, HpackCountHeader, &count), 0);
+	EXPECT_LT(hpack_decode_headers(&hpack, above_limit, above_len, HpackCountHeader, &count), 0);
+	EXPECT_EQ(hpack.max_allowed_table_size, (size_t)HPACK_INITIAL_TABLE_SIZE);
 	EXPECT_EQ(hpack.max_dynamic_table_size, (size_t)HPACK_MAX_DYNAMIC_TABLE_SIZE);
 	hpack_free_context(&hpack);
 }
@@ -257,6 +264,9 @@ TEST_F(LIBHTTP2, HpackResizeEvictsDynamicEntriesBeforeReuse)
 	ASSERT_GT(hpack.entry_count, 0);
 	ASSERT_GT(hpack.dynamic_table_size, 0U);
 
+	/* A zero SETTINGS_HEADER_TABLE_SIZE both evicts existing entries and
+	 * prevents the encoder from adding new ones. */
+	hpack.max_allowed_table_size = 0;
 	hpack_resize_dynamic_table(&hpack, 0);
 	EXPECT_EQ(hpack.entry_count, 0);
 	EXPECT_EQ(hpack.dynamic_table_size, 0U);
@@ -278,7 +288,9 @@ TEST_F(LIBHTTP2, HpackDecodeIndexedDynamicNameSurvivesEviction)
 
 	ASSERT_GT(hpack_encode_header(&hpack, "x-hpack-uaf", "one", buf, sizeof(buf)), 0);
 	ASSERT_EQ(hpack.entry_count, 1);
-	hpack.max_dynamic_table_size = hpack.dynamic_table_size;
+	/* Let the new entry evict the old one; max_allowed_table_size is the
+	 * effective limit used by hpack_add_dynamic_entry(). */
+	hpack.max_allowed_table_size = hpack.dynamic_table_size;
 
 	const uint8_t reuse_dynamic_name[] = {
 		0x7e,              /* literal indexed, name index 62: first dynamic entry */

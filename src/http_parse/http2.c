@@ -105,6 +105,7 @@ const char *http2_error_to_string(int ret)
 #define HTTP2_DEFAULT_PENDING_SEND_TIMEOUT_SEC 30
 #define HTTP2_DEFAULT_MAX_CONN_RECV_BODY_BYTES (4 * 1024 * 1024)
 #define HTTP2_MAX_CONSECUTIVE_REFUSED_STREAMS 64
+#define HTTP2_MAX_TRACKED_REFUSED_STREAMS 256
 #define HTTP2_MAX_HEADER_LIST_SIZE 65536
 #define HTTP2_MAX_HEADER_COUNT 256
 #define HTTP2_MAX_SETTINGS_PER_SEC 32
@@ -180,6 +181,8 @@ struct http2_ctx {
 	uint32_t next_stream_id;
 	uint32_t max_local_stream_id_seen;
 	uint32_t max_peer_stream_id_seen;
+	/* Highest peer stream actually accepted for processing; safe for GOAWAY. */
+	uint32_t last_peer_stream_id_processed;
 	int send_conn_window_size;
 	int recv_conn_window_size;
 	uint32_t peer_max_frame_size;
@@ -210,6 +213,10 @@ struct http2_ctx {
 	/* Streams */
 	DECLARE_HASHTABLE(stream_map, 8);
 	struct list_head streams;
+
+	/* Refused stream IDs (ring buffer, for late DATA discard only) */
+	uint32_t refused_stream_ids[HTTP2_MAX_TRACKED_REFUSED_STREAMS];
+	unsigned int refused_stream_next;
 
 	/* Frame buffers */
 	uint8_t read_buffer[HTTP2_DEFAULT_MAX_FRAME_SIZE + HTTP2_FRAME_HEADER_SIZE];
@@ -256,6 +263,10 @@ static int _http2_on_trailer(void *invalid, const char *name, const char *value)
 static void _http2_free_headers(struct http2_stream *stream);
 static struct http2_stream *_http2_find_stream(struct http2_ctx *ctx, uint32_t stream_id);
 static int _http2_stream_add_header(struct http2_stream *stream, const char *name, const char *value);
+static int _http2_stream_was_refused(struct http2_ctx *ctx, uint32_t stream_id);
+static void _http2_track_refused_stream(struct http2_ctx *ctx, uint32_t stream_id);
+static void _http2_stream_mark_active(struct http2_stream *stream);
+static void _http2_stream_mark_closed(struct http2_stream *stream);
 
 /* Utility functions */
 static int _http2_is_local_stream_id(struct http2_ctx *ctx, uint32_t stream_id)
@@ -278,6 +289,65 @@ static int _http2_stream_id_was_seen(struct http2_ctx *ctx, uint32_t stream_id)
 	}
 
 	return stream_id <= ctx->max_peer_stream_id_seen;
+}
+
+static int _http2_stream_was_refused(struct http2_ctx *ctx, uint32_t stream_id)
+{
+	int i;
+
+	if (ctx == NULL || stream_id == 0) {
+		return 0;
+	}
+
+	for (i = 0; i < HTTP2_MAX_TRACKED_REFUSED_STREAMS; i++) {
+		if (ctx->refused_stream_ids[i] == stream_id) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static void _http2_track_refused_stream(struct http2_ctx *ctx, uint32_t stream_id)
+{
+	if (ctx == NULL || stream_id == 0) {
+		return;
+	}
+
+	ctx->refused_stream_ids[ctx->refused_stream_next % HTTP2_MAX_TRACKED_REFUSED_STREAMS] = stream_id;
+	ctx->refused_stream_next++;
+}
+
+/* Callers hold ctx->mutex. Only IDLE->OPEN and active->CLOSED change the
+ * RFC 9113 concurrency count; OPEN<->half-closed transitions do not. */
+static void _http2_stream_mark_active(struct http2_stream *stream)
+{
+	struct http2_ctx *ctx = stream ? stream->ctx : NULL;
+
+	if (ctx != NULL && stream->state == HTTP2_STREAM_IDLE) {
+		if (_http2_is_local_stream_id(ctx, stream->stream_id)) {
+			ctx->active_local_streams++;
+		} else {
+			ctx->active_peer_streams++;
+		}
+	}
+	stream->state = HTTP2_STREAM_OPEN;
+}
+
+static void _http2_stream_mark_closed(struct http2_stream *stream)
+{
+	struct http2_ctx *ctx = stream ? stream->ctx : NULL;
+	int was_active = stream != NULL && (stream->state == HTTP2_STREAM_OPEN ||
+									  stream->state == HTTP2_STREAM_HALF_CLOSED_LOCAL ||
+									  stream->state == HTTP2_STREAM_HALF_CLOSED_REMOTE);
+
+	if (ctx != NULL && was_active) {
+		if (_http2_is_local_stream_id(ctx, stream->stream_id)) {
+			ctx->active_local_streams--;
+		} else {
+			ctx->active_peer_streams--;
+		}
+	}
+	stream->state = HTTP2_STREAM_CLOSED;
 }
 
 static uint32_t read_uint32(const uint8_t *data)
@@ -527,7 +597,7 @@ static void _http2_mark_stream_reset(struct http2_stream *stream)
 		return;
 	}
 
-	stream->state = HTTP2_STREAM_CLOSED;
+	_http2_stream_mark_closed(stream);
 	stream->end_stream_received = 1;
 	stream->end_stream_read_handled = 1;
 	stream->body_buffer_len = 0;
@@ -590,7 +660,9 @@ static int _http2_send_frame(struct http2_ctx *ctx, const uint8_t *data, int len
 	}
 
 	pthread_mutex_lock(&ctx->mutex);
-	if (ctx->status < 0) {
+	/* New frames are rejected after an error, but already queued frames (notably
+	 * GOAWAY) must still be flushed before the connection is closed. */
+	if (ctx->status < 0 && len > 0) {
 		pthread_mutex_unlock(&ctx->mutex);
 		return -1;
 	}
@@ -754,6 +826,11 @@ static int _http2_send_goaway(struct http2_ctx *ctx, uint32_t last_stream_id, ui
 	uint8_t frame[HTTP2_FRAME_HEADER_SIZE + 8 + 256];
 	int offset = HTTP2_FRAME_HEADER_SIZE;
 
+	/* Refused streams are never processed; never advertise them as processed. */
+	if (ctx != NULL && last_stream_id > ctx->last_peer_stream_id_processed) {
+		last_stream_id = ctx->last_peer_stream_id_processed;
+	}
+
 	write_uint32(frame + offset, last_stream_id & 0x7FFFFFFF);
 	write_uint32(frame + offset + 4, error_code);
 	if (debug_len > 0 && debug_len <= 256) {
@@ -891,8 +968,8 @@ static struct http2_stream *_http2_create_stream(struct http2_ctx *ctx, uint32_t
 {
 	int is_local_stream = _http2_is_local_stream_id(ctx, stream_id);
 
-	/* SETTINGS_MAX_CONCURRENT_STREAMS is directional. Local settings limit
-	 * peer-initiated streams; peer settings limit locally initiated streams. */
+	/* SETTINGS_MAX_CONCURRENT_STREAMS is directional. active_* counts only
+	 * open/half-closed streams (RFC 9113 section 5.1.2). */
 	if (is_local_stream) {
 		if ((uint32_t)ctx->active_local_streams >= ctx->peer_max_concurrent_streams) {
 			tlog(TLOG_DEBUG, "HTTP/2: Peer max concurrent streams limit reached (%u)",
@@ -940,18 +1017,11 @@ static struct http2_stream *_http2_create_stream(struct http2_ctx *ctx, uint32_t
 		if (stream_id > ctx->max_local_stream_id_seen) {
 			ctx->max_local_stream_id_seen = stream_id;
 		}
-	} else {
-		if (stream_id > ctx->max_peer_stream_id_seen) {
-			ctx->max_peer_stream_id_seen = stream_id;
-		}
+	} else if (stream_id > ctx->max_peer_stream_id_seen) {
+		ctx->max_peer_stream_id_seen = stream_id;
 	}
 	hash_add(ctx->stream_map, &stream->hash_node, stream->stream_id);
 	list_add(&stream->node, &ctx->streams);
-	if (is_local_stream) {
-		ctx->active_local_streams++;
-	} else {
-		ctx->active_peer_streams++;
-	}
 	pthread_mutex_unlock(&ctx->mutex);
 
 	return stream;
@@ -967,6 +1037,8 @@ static int _http2_remove_stream(struct http2_stream *stream, int do_put)
 	}
 
 	ctx = stream->ctx;
+	int was_active = stream->state == HTTP2_STREAM_OPEN || stream->state == HTTP2_STREAM_HALF_CLOSED_LOCAL ||
+					 stream->state == HTTP2_STREAM_HALF_CLOSED_REMOTE;
 	if (ctx) {
 		pthread_mutex_lock(&ctx->mutex);
 	}
@@ -990,15 +1062,15 @@ static int _http2_remove_stream(struct http2_stream *stream, int do_put)
 			_http2_stream_clear_pending_send(stream);
 		}
 		list_del_init(&stream->node);
-		stream->ctx = NULL; /* Break link to ctx to prevent UAF if ctx dies first */
-		if (ctx) {
+		if (ctx && was_active) {
 			if (_http2_is_local_stream_id(ctx, stream->stream_id)) {
 				ctx->active_local_streams--;
 			} else {
 				ctx->active_peer_streams--;
 			}
 		}
-		
+		stream->ctx = NULL; /* Break link to ctx to prevent UAF if ctx dies first */
+
 		/* Only release ownership if we successfully removed it from the list.
 		   This prevents double-free if called concurrently or recursively. */
 		if (do_put) {
@@ -1094,7 +1166,7 @@ static void _http2_stream_mark_end_sent(struct http2_stream *stream)
 	if (stream->state == HTTP2_STREAM_OPEN) {
 		stream->state = HTTP2_STREAM_HALF_CLOSED_LOCAL;
 	} else if (stream->state == HTTP2_STREAM_HALF_CLOSED_REMOTE) {
-		stream->state = HTTP2_STREAM_CLOSED;
+		_http2_stream_mark_closed(stream);
 	}
 }
 
@@ -1204,8 +1276,8 @@ static int _http2_stream_queue_send_body(struct http2_stream *stream, const uint
 	max_stream_bytes = _http2_get_max_pending_send_bytes(ctx);
 	if (max_stream_bytes > 0 && needed > max_stream_bytes) {
 		_http2_stream_clear_pending_send(stream);
-		http2_send_rst_stream(ctx, stream->stream_id, HTTP2_RST_FLOW_CONTROL_ERROR);
-		stream->state = HTTP2_STREAM_CLOSED;
+		http2_send_rst_stream(ctx, stream->stream_id, HTTP2_RST_ENHANCE_YOUR_CALM);
+		_http2_stream_mark_closed(stream);
 		_http2_remove_stream(stream, 1);
 		errno = ENOBUFS;
 		return -1;
@@ -1215,11 +1287,11 @@ static int _http2_stream_queue_send_body(struct http2_stream *stream, const uint
 	if (max_conn_bytes > 0 && ctx->total_pending_send_bytes + (size_t)len > (size_t)max_conn_bytes) {
 		_http2_stream_clear_pending_send(stream);
 		if (ctx->send_conn_window_size <= 0) {
-			_http2_send_goaway(ctx, ctx->max_peer_stream_id_seen, HTTP2_RST_FLOW_CONTROL_ERROR, NULL, 0);
+			_http2_send_goaway(ctx, ctx->max_peer_stream_id_seen, HTTP2_RST_ENHANCE_YOUR_CALM, NULL, 0);
 			ctx->status = HTTP2_ERR_PROTOCOL;
 		} else {
-			http2_send_rst_stream(ctx, stream->stream_id, HTTP2_RST_FLOW_CONTROL_ERROR);
-			stream->state = HTTP2_STREAM_CLOSED;
+			http2_send_rst_stream(ctx, stream->stream_id, HTTP2_RST_ENHANCE_YOUR_CALM);
+			_http2_stream_mark_closed(stream);
 		}
 		_http2_remove_stream(stream, 1);
 		errno = ENOBUFS;
@@ -1300,12 +1372,12 @@ static void _http2_ctx_flush_pending_send_bodies(struct http2_ctx *ctx)
 			now_ms > stream->pending_send_stall_since_ms &&
 			(now_ms - stream->pending_send_stall_since_ms) >= (unsigned long)timeout_sec * 1000UL) {
 			if (ctx->send_conn_window_size <= 0) {
-				_http2_send_goaway(ctx, ctx->max_peer_stream_id_seen, HTTP2_RST_FLOW_CONTROL_ERROR, NULL, 0);
+				_http2_send_goaway(ctx, ctx->max_peer_stream_id_seen, HTTP2_RST_ENHANCE_YOUR_CALM, NULL, 0);
 				ctx->status = HTTP2_ERR_PROTOCOL;
 				return;
 			}
-			http2_send_rst_stream(ctx, stream->stream_id, HTTP2_RST_FLOW_CONTROL_ERROR);
-			stream->state = HTTP2_STREAM_CLOSED;
+			http2_send_rst_stream(ctx, stream->stream_id, HTTP2_RST_ENHANCE_YOUR_CALM);
+			_http2_stream_mark_closed(stream);
 			_http2_remove_stream(stream, 1);
 		}
 	}
@@ -1363,6 +1435,11 @@ static int _http2_process_data_frame(struct http2_ctx *ctx, int stream_id, const
 
 	struct http2_stream *stream = _http2_find_stream(ctx, stream_id);
 	if (!stream) {
+		/* A stream refused with REFUSED_STREAM was never processed; silently drop
+		 * its late DATA while still returning connection-level flow credit. */
+		if (_http2_stream_was_refused(ctx, stream_id)) {
+			return _http2_return_discarded_data_credit(ctx, frame_len);
+		}
 		if (_http2_stream_id_was_seen(ctx, stream_id)) {
 			http2_send_rst_stream(ctx, stream_id, HTTP2_RST_STREAM_CLOSED);
 			return _http2_return_discarded_data_credit(ctx, frame_len);
@@ -1420,7 +1497,7 @@ static int _http2_process_data_frame(struct http2_ctx *ctx, int stream_id, const
 
 	int max_conn_recv_bytes = _http2_get_max_conn_recv_body_bytes(ctx);
 	if (max_conn_recv_bytes > 0 && ctx->total_recv_body_bytes + (size_t)len > (size_t)max_conn_recv_bytes) {
-		_http2_send_goaway(ctx, ctx->max_peer_stream_id_seen, HTTP2_RST_FLOW_CONTROL_ERROR, NULL, 0);
+		_http2_send_goaway(ctx, ctx->max_peer_stream_id_seen, HTTP2_RST_ENHANCE_YOUR_CALM, NULL, 0);
 		ctx->status = HTTP2_ERR_PROTOCOL;
 		return -1;
 	}
@@ -1473,7 +1550,7 @@ static int _http2_process_data_frame(struct http2_ctx *ctx, int stream_id, const
 		if (stream->state == HTTP2_STREAM_OPEN) {
 			stream->state = HTTP2_STREAM_HALF_CLOSED_REMOTE;
 		} else if (stream->state == HTTP2_STREAM_HALF_CLOSED_LOCAL) {
-			stream->state = HTTP2_STREAM_CLOSED;
+			_http2_stream_mark_closed(stream);
 		}
 	}
 
@@ -1589,6 +1666,7 @@ static int _http2_process_headers_frame(struct http2_ctx *ctx, int stream_id, co
 				if (!_http2_is_local_stream_id(ctx, stream_id) && (uint32_t)stream_id > ctx->max_peer_stream_id_seen) {
 					ctx->max_peer_stream_id_seen = stream_id;
 				}
+				_http2_track_refused_stream(ctx, stream_id);
 				/* Refuse immediately; the remaining header block is decoded below
 				 * only to keep the connection-level HPACK state synchronized. */
 				http2_send_rst_stream(ctx, stream_id, HTTP2_RST_REFUSED_STREAM);
@@ -1600,6 +1678,12 @@ static int _http2_process_headers_frame(struct http2_ctx *ctx, int stream_id, co
 			stream = _http2_create_stream(ctx, stream_id);
 			if (!stream) {
 				return -1;
+			}
+			/* Receiving HEADERS opens the stream immediately (RFC 9113 section 5.1). */
+			_http2_stream_mark_active(stream);
+			if (!_http2_is_local_stream_id(ctx, stream_id) &&
+				stream_id > ctx->last_peer_stream_id_processed) {
+				ctx->last_peer_stream_id_processed = stream_id;
 			}
 		}
 	} else if (stream->end_stream_received || stream->state == HTTP2_STREAM_CLOSED) {
@@ -1681,7 +1765,7 @@ static int _http2_process_headers_frame(struct http2_ctx *ctx, int stream_id, co
 	stream->headers_received = 1;
 
 	if (stream->state == HTTP2_STREAM_IDLE) {
-		stream->state = HTTP2_STREAM_OPEN;
+		_http2_stream_mark_active(stream);
 	}
 
 	if (headers_flags & HTTP2_FLAG_END_STREAM) {
@@ -2345,6 +2429,8 @@ static void _http2_ctx_init_common(struct http2_ctx *ctx, const struct http2_ctx
 	ctx->recv_initial_window_size = HTTP2_DEFAULT_WINDOW_SIZE;
 	ctx->active_local_streams = 0;
 	ctx->active_peer_streams = 0;
+	ctx->last_peer_stream_id_processed = 0;
+	ctx->refused_stream_next = 0;
 	ctx->peer_max_concurrent_streams = UINT32_MAX;
 
 	/* Initialize settings with defaults or provided values */
@@ -2702,7 +2788,7 @@ void http2_stream_close(struct http2_stream *stream)
 			stream->close_after_send = 1;
 			stream->ex_data = NULL;
 			if (_http2_stream_flush_pending_send(stream) < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
-				stream->state = HTTP2_STREAM_CLOSED;
+				_http2_stream_mark_closed(stream);
 			}
 			if (_http2_stream_has_pending_send(stream)) {
 				pthread_mutex_unlock(&ctx->mutex);
@@ -2716,7 +2802,7 @@ void http2_stream_close(struct http2_stream *stream)
 		 * is still idle from the peer's point of view; RST_STREAM is forbidden. */
 		int send_rst = ctx->status >= 0 && stream->headers_sent && !stream->reset_error &&
 					   !(stream->end_stream_sent && stream->end_stream_received);
-		stream->state = HTTP2_STREAM_CLOSED;
+		_http2_stream_mark_closed(stream);
 		stream->ex_data = NULL;
 		if (send_rst) {
 			http2_send_rst_stream(ctx, stream->stream_id, 0); /* NO_ERROR */
@@ -2821,7 +2907,7 @@ int http2_stream_set_request(struct http2_stream *stream, const char *method, co
 			stream->end_stream_sent = 1;
 		}
 		if (stream->state == HTTP2_STREAM_IDLE) {
-			stream->state = HTTP2_STREAM_OPEN;
+			_http2_stream_mark_active(stream);
 		}
 	}
 
