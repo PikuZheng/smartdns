@@ -2,8 +2,7 @@
 
 [![fetch upstream](https://github.com/PikuZheng/smartdns/actions/workflows/fetch%20upstream.yml/badge.svg)](https://github.com/PikuZheng/smartdns/actions/workflows/fetch%20upstream.yml)
 [![Test Build](https://github.com/PikuZheng/smartdns/actions/workflows/test-new.yml/badge.svg)](https://github.com/PikuZheng/smartdns/actions/workflows/test-new.yml)
-[![Test Build Openwrt](https://github.com/PikuZheng/smartdns/actions/workflows/test-openwrt.yml/badge.svg)](https://github.com/PikuZheng/smartdns/actions/workflows/test-openwrt.yml)
-[![Docker Image CI](https://github.com/PikuZheng/smartdns/actions/workflows/deploy-docker-ui.yml/badge.svg)](https://github.com/PikuZheng/smartdns/actions/workflows/deploy-docker-ui.yml)
+[![Docker Image CI](https://github.com/PikuZheng/smartdns/actions/workflows/deploy-docker-ui-zig.yml/badge.svg)](https://github.com/PikuZheng/smartdns/actions/workflows/deploy-docker-ui-zig.yml)
 
 [![latest version](https://img.shields.io/docker/v/pikuzheng/smartdns?sort=date&display_name=tag&color=blue&logo=github&label=最新编译版本)](https://github.com/PikuZheng/smartdns/releases)
 [![upstream latest version](https://img.shields.io/github/v/release/pymumu/smartdns?display_name=tag&color=blue&logo=github&label=上游最新版本)](https://github.com/pymumu/smartdns/releases)
