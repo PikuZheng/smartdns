@@ -806,6 +806,13 @@ int dns_server_run(void)
 			continue;
 		}
 
+		/* Refresh the timestamp after epoll_wait(). It is passed to
+		 * _dns_server_process_tls() as the start of this event batch and is used
+		 * to cap total handshake work at 100ms. Reset the per-batch handshake
+		 * count so the first handshake is always allowed. */
+		now = get_tick_count();
+		server.tls_handshake_num_in_loop = 0;
+
 		for (i = 0; i < num; i++) {
 			struct epoll_event *event = &events[i];
 			/* read event */

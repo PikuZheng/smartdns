@@ -440,6 +440,8 @@ struct dns_server {
 	struct list_head request_list;
 	atomic_t request_num;
 	atomic_t tls_handshaking_num;
+	/* TLS handshakes already started in the current epoll event batch. */
+	int tls_handshake_num_in_loop;
 
 	DECLARE_HASHTABLE(request_pending, 12);
 	pthread_mutex_t request_pending_lock;
