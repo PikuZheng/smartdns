@@ -23,7 +23,18 @@
 #include "request.h"
 
 #include "smartdns/fast_ping.h"
+#include "../fast_ping/fast_ping.h"
 #include <string.h>
+
+static void _dns_server_ping_userptr_get(void *userptr)
+{
+	_dns_server_request_get((struct dns_request *)userptr);
+}
+
+static void _dns_server_ping_userptr_put(void *userptr)
+{
+	_dns_server_request_release((struct dns_request *)userptr);
+}
 
 static void _dns_server_ping_result(struct ping_host_struct *ping_host, const char *host, FAST_PING_RESULT result,
 									struct sockaddr *addr, socklen_t addr_len, int seqno, int ttl, struct timeval *tv,
@@ -41,8 +52,7 @@ static void _dns_server_ping_result(struct ping_host_struct *ping_host, const ch
 
 	last_rtt = request->ping_time;
 	if (result == PING_RESULT_END) {
-		_dns_server_request_release(request);
-		fast_ping_stop(ping_host);
+		_fast_ping_stop_task(ping_host);
 		return;
 	} else if (result == PING_RESULT_TIMEOUT) {
 		tlog(TLOG_DEBUG, "ping %s timeout", host);
@@ -129,10 +139,21 @@ out:
 
 static int _dns_server_ping(struct dns_request *request, PING_TYPE type, char *ip, int timeout)
 {
-	if (fast_ping_start(type, ip, 1, 0, timeout, _dns_server_ping_result, request) == NULL) {
+	struct ping_host_struct *ping_host = NULL;
+
+	ping_host = _fast_ping_create(type, ip, 1, 0, timeout, _dns_server_ping_result, request,
+								  _dns_server_ping_userptr_get, _dns_server_ping_userptr_put);
+	if (ping_host == NULL) {
 		return -1;
 	}
 
+	if (_fast_ping_activate(ping_host) != 0) {
+		_fast_ping_release_handle(ping_host);
+		return -1;
+	}
+
+	_fast_ping_release_handle(ping_host);
+	_dns_server_request_release(request);
 	return 0;
 }
 

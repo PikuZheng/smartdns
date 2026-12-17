@@ -39,10 +39,32 @@ void fast_ping_test_set_notify_alloc_failure(int fail)
 static void _fast_ping_release_notify_event(struct fast_ping_notify_event *event)
 {
 	struct ping_host_struct *host = event->ping_host;
-	if (event != &host->end_event) {
+	int is_end = event == &host->end_event;
+	int is_last = 0;
+
+	pthread_mutex_lock(&ping.notify_lock);
+	list_del_init(&event->list);
+	if (host) {
+		atomic_dec(&host->notify_count);
+		is_last = atomic_read(&host->notify_count) == 0;
+	}
+	pthread_mutex_unlock(&ping.notify_lock);
+
+	if (host) {
+		if (host->userptr_put) {
+			host->userptr_put(host->userptr);
+		}
+		_fast_ping_host_put(host);
+	}
+	if (!is_end) {
 		free(event);
 	}
-	_fast_ping_host_put(host);
+
+	if (is_last) {
+		pthread_mutex_lock(&ping.notify_lock);
+		pthread_cond_broadcast(&ping.notify_cond);
+		pthread_mutex_unlock(&ping.notify_lock);
+	}
 }
 
 int _fast_ping_send_notify_event(struct ping_host_struct *ping_host, FAST_PING_RESULT ping_result, unsigned int seq,
@@ -67,7 +89,15 @@ int _fast_ping_send_notify_event(struct ping_host_struct *ping_host, FAST_PING_R
 	notify_event->seq = seq;
 	notify_event->ttl = ttl;
 	notify_event->ping_result = ping_result;
+	notify_event->error = ping_host->error;
 	notify_event->tvresult = *tvresult;
+
+	if (atomic_read(&ping_host->run) == 0 && ping_result != PING_RESULT_END && ping_result != PING_RESULT_ERROR) {
+		if (notify_event != &ping_host->end_event) {
+			free(notify_event);
+		}
+		return -1;
+	}
 
 	pthread_mutex_lock(&ping.notify_lock);
 	if (list_empty(&ping.notify_event_list)) {
@@ -76,6 +106,11 @@ int _fast_ping_send_notify_event(struct ping_host_struct *ping_host, FAST_PING_R
 	list_add_tail(&notify_event->list, &ping.notify_event_list);
 	notify_event->ping_host = ping_host;
 	_fast_ping_host_get(ping_host);
+	atomic_inc(&notify_event->ping_host->notify_count);
+	/* Only a queued event takes a userptr reference; failure paths take none. */
+	if (ping_host->userptr_get) {
+		ping_host->userptr_get(ping_host->userptr);
+	}
 	pthread_mutex_unlock(&ping.notify_lock);
 
 	return 0;
@@ -91,7 +126,7 @@ static void _fast_ping_process_notify_event(struct fast_ping_notify_event *ping_
 
 	ping_host->ping_callback(ping_host, ping_host->host, ping_notify_event->ping_result, &ping_host->addr,
 							 ping_host->addr_len, ping_notify_event->seq, ping_notify_event->ttl,
-							 &ping_notify_event->tvresult, ping_host->error, ping_host->userptr);
+							 &ping_notify_event->tvresult, ping_notify_event->error, ping_host->userptr);
 }
 
 static struct fast_ping_notify_event *_fast_ping_pop_notify_event(void)

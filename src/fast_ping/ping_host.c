@@ -92,6 +92,7 @@ void _fast_ping_host_remove(struct ping_host_struct *ping_host)
 		return;
 	}
 	hash_del(&ping_host->addr_node);
+	atomic_set(&ping_host->run, 0);
 	/* Keep the map reference until the worker finishes the epoll batch. */
 	if (list_empty(&ping.retired_hosts)) {
 		_fast_ping_wakeup_thread();
@@ -107,6 +108,11 @@ void _fast_ping_host_remove(struct ping_host_struct *ping_host)
 	}
 
 	pthread_mutex_unlock(&ping.map_lock);
+
+	/* Release the task-level userptr reference taken in activate. */
+	if (ping_host->userptr_put) {
+		ping_host->userptr_put(ping_host->userptr);
+	}
 }
 
 void _fast_ping_retire_hosts(void)
