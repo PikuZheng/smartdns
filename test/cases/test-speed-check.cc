@@ -24,18 +24,28 @@
 #include "gtest/gtest.h"
 #include <fstream>
 
-class SpeedCheck : public ::testing::Test
-{
-  protected:
-	virtual void SetUp() {}
-	virtual void TearDown() {}
-};
-
 #include "dns_conf/speed_check_mode.h"
 #include "dns_server/dualstack.h"
 #include "dns_server/request.h"
 #include "dns_server/speed_check.h"
 #include "smartdns/dns_server.h"
+#include "smartdns/lib/hashtable.h"
+
+class SpeedCheck : public ::testing::Test
+{
+  protected:
+	virtual void SetUp()
+	{
+		pthread_mutex_init(&server.ping_ip_pool.lock, nullptr);
+		__hash_init(server.ping_ip_pool.map, sizeof(server.ping_ip_pool.map) / sizeof(server.ping_ip_pool.map[0]));
+		INIT_LIST_HEAD(&server.ping_ip_pool.expire_list);
+		server.ping_ip_pool.num = 0;
+	}
+	virtual void TearDown()
+	{
+		pthread_mutex_destroy(&server.ping_ip_pool.lock);
+	}
+};
 
 static thread_local int speed_check_connect_error;
 thread_local int (*override_connect)(int, const struct sockaddr *, socklen_t);
@@ -70,6 +80,9 @@ TEST_F(SpeedCheck, Ipv6ProbeFailureKeepsIpv6Ready)
 	struct dns_domain_check_orders orders = {};
 	orders.orders[0] = {DOMAIN_CHECK_TCP, 1};
 	struct dns_request request = {};
+	atomic_set(&request.refcnt, 1);
+	INIT_LIST_HEAD(&request.list);
+	INIT_LIST_HEAD(&request.check_list);
 	request.check_order_list = &orders;
 	char ip[] = "[2001:4860::1]";
 	int previous_ready = is_ipv6_ready;

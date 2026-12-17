@@ -24,6 +24,9 @@
 
 #include "smartdns/fast_ping.h"
 #include "../fast_ping/fast_ping.h"
+#include "../fast_ping/ping_host.h"
+#include <errno.h>
+#include <pthread.h>
 #include <string.h>
 
 static void _dns_server_ping_userptr_get(void *userptr)
@@ -34,6 +37,258 @@ static void _dns_server_ping_userptr_get(void *userptr)
 static void _dns_server_ping_userptr_put(void *userptr)
 {
 	_dns_server_request_release((struct dns_request *)userptr);
+}
+
+struct dns_ping_waiter {
+	struct list_head list;
+	struct dns_request *request;
+};
+
+struct dns_ping_ip_entry {
+	struct hlist_node node;
+	struct list_head expire;
+	struct list_head waiters;
+	PING_TYPE type;
+	char ip[DNS_MAX_CNAME_LEN];
+	unsigned long expire_tick;
+	struct ping_host_struct *ping_host;
+};
+
+static void _dns_server_ping_result(struct ping_host_struct *ping_host, const char *host, FAST_PING_RESULT result,
+									struct sockaddr *addr, socklen_t addr_len, int seqno, int ttl, struct timeval *tv,
+									int error, void *userptr);
+
+static uint32_t _dns_server_ping_ip_key(const char *ip, PING_TYPE type)
+{
+	uint32_t key = hash_string(ip);
+	return jhash(&type, sizeof(type), key);
+}
+
+static struct dns_ping_ip_entry *_dns_server_ping_ip_find_locked(const char *ip, PING_TYPE type)
+{
+	struct dns_ping_ip_entry *entry = NULL;
+	uint32_t key = _dns_server_ping_ip_key(ip, type);
+
+	hash_for_each_possible(server.ping_ip_pool.map, entry, node, key)
+	{
+		if (entry->type != type || strncmp(entry->ip, ip, DNS_MAX_CNAME_LEN) != 0) {
+			continue;
+		}
+		return entry;
+	}
+
+	return NULL;
+}
+
+static void _dns_server_ping_ip_waiter_release(struct list_head *waiters)
+{
+	struct dns_ping_waiter *waiter = NULL;
+	struct dns_ping_waiter *tmp = NULL;
+
+	list_for_each_entry_safe(waiter, tmp, waiters, list)
+	{
+		list_del_init(&waiter->list);
+		_dns_server_request_release(waiter->request);
+		free(waiter);
+	}
+}
+
+static void _dns_server_ping_ip_waiter_dispatch(struct list_head *waiters, const char *host, FAST_PING_RESULT result,
+												struct sockaddr *addr, socklen_t addr_len, unsigned int seqno, int ttl,
+												struct timeval *tv, int error)
+{
+	struct dns_ping_waiter *waiter = NULL;
+	struct dns_ping_waiter *tmp = NULL;
+
+	list_for_each_entry_safe(waiter, tmp, waiters, list)
+	{
+		list_del_init(&waiter->list);
+		_dns_server_ping_result(NULL, host, result, addr, addr_len, seqno, ttl, tv, error, waiter->request);
+		_dns_server_request_release(waiter->request);
+		free(waiter);
+	}
+}
+
+static void _dns_server_ping_ip_entry_unlink_locked(struct dns_ping_ip_entry *entry)
+{
+	hash_del(&entry->node);
+	list_del_init(&entry->expire);
+	server.ping_ip_pool.num--;
+}
+
+static void _dns_server_ping_ip_entry_destroy(struct dns_ping_ip_entry *entry)
+{
+	if (entry->ping_host != NULL) {
+		_fast_ping_host_put(entry->ping_host);
+	}
+	free(entry);
+}
+
+static void _dns_server_ping_ip_expire_locked(unsigned long now, struct list_head *expired)
+{
+	struct dns_ping_ip_entry *entry = NULL;
+	struct dns_ping_ip_entry *tmp = NULL;
+
+	list_for_each_entry_safe(entry, tmp, &server.ping_ip_pool.expire_list, expire)
+	{
+		if ((long)(now - entry->expire_tick) < 0) {
+			break;
+		}
+		_dns_server_ping_ip_entry_unlink_locked(entry);
+		list_add_tail(&entry->expire, expired);
+	}
+}
+
+static void _dns_server_ping_ip_expire_cleanup(struct list_head *expired)
+{
+	struct dns_ping_ip_entry *entry = NULL;
+	struct dns_ping_ip_entry *tmp = NULL;
+
+	list_for_each_entry_safe(entry, tmp, expired, expire)
+	{
+		list_del_init(&entry->expire);
+		_dns_server_ping_ip_waiter_dispatch(&entry->waiters, entry->ip, PING_RESULT_TIMEOUT, NULL, 0, 0, 0, NULL, 0);
+		if (entry->ping_host != NULL) {
+			_fast_ping_stop_task(entry->ping_host);
+		}
+		_dns_server_ping_ip_entry_destroy(entry);
+	}
+}
+
+static int _dns_server_ping_ip_attach_locked(struct dns_ping_ip_entry *entry, struct dns_request *request)
+{
+	struct dns_ping_waiter *waiter = NULL;
+
+	waiter = zalloc(1, sizeof(*waiter));
+	if (waiter == NULL) {
+		return -1;
+	}
+
+	waiter->request = request;
+	INIT_LIST_HEAD(&waiter->list);
+	list_add_tail(&waiter->list, &entry->waiters);
+	return 0;
+}
+
+static int _dns_server_ping_ip_attach_existing(const char *ip, PING_TYPE type, struct dns_request *request)
+{
+	struct dns_ping_ip_entry *entry = NULL;
+	LIST_HEAD(expired);
+	unsigned long now = get_tick_count();
+	int ret = 0;
+
+	pthread_mutex_lock(&server.ping_ip_pool.lock);
+	_dns_server_ping_ip_expire_locked(now, &expired);
+	entry = _dns_server_ping_ip_find_locked(ip, type);
+	if (entry != NULL) {
+		ret = _dns_server_ping_ip_attach_locked(entry, request) == 0 ? 1 : -1;
+	}
+	pthread_mutex_unlock(&server.ping_ip_pool.lock);
+
+	_dns_server_ping_ip_expire_cleanup(&expired);
+	return ret;
+}
+
+static int _dns_server_ping_ip_add_or_attach(const char *ip, PING_TYPE type, struct ping_host_struct *ping_host,
+											 struct dns_request *request)
+{
+	struct dns_ping_ip_entry *entry = NULL;
+	LIST_HEAD(expired);
+	uint32_t key = _dns_server_ping_ip_key(ip, type);
+	unsigned long now = get_tick_count();
+	int max_num = dns_conf.max_query_limit;
+	int ret = 0;
+
+	pthread_mutex_lock(&server.ping_ip_pool.lock);
+	_dns_server_ping_ip_expire_locked(now, &expired);
+	entry = _dns_server_ping_ip_find_locked(ip, type);
+	if (entry != NULL) {
+		ret = _dns_server_ping_ip_attach_locked(entry, request) == 0 ? 1 : -1;
+		goto out;
+	}
+
+	if (max_num > 0 && server.ping_ip_pool.num >= max_num) {
+		ret = -1;
+		goto out;
+	}
+
+	entry = zalloc(1, sizeof(*entry));
+	if (entry == NULL) {
+		ret = -1;
+		goto out;
+	}
+	entry->type = type;
+	entry->ping_host = ping_host;
+	_fast_ping_host_get(ping_host);
+	safe_strncpy(entry->ip, ip, sizeof(entry->ip));
+	entry->expire_tick = now + DNS_PING_TIMEOUT;
+	INIT_HLIST_NODE(&entry->node);
+	INIT_LIST_HEAD(&entry->expire);
+	INIT_LIST_HEAD(&entry->waiters);
+	hash_add(server.ping_ip_pool.map, &entry->node, key);
+	list_add_tail(&entry->expire, &server.ping_ip_pool.expire_list);
+	server.ping_ip_pool.num++;
+out:
+	pthread_mutex_unlock(&server.ping_ip_pool.lock);
+
+	_dns_server_ping_ip_expire_cleanup(&expired);
+	return ret;
+}
+
+static struct dns_ping_ip_entry *_dns_server_ping_ip_take_entry_by_host(struct ping_host_struct *ping_host)
+{
+	struct dns_ping_ip_entry *entry = NULL;
+	struct dns_ping_ip_entry *tmp = NULL;
+
+	pthread_mutex_lock(&server.ping_ip_pool.lock);
+	list_for_each_entry_safe(entry, tmp, &server.ping_ip_pool.expire_list, expire)
+	{
+		if (entry->ping_host != ping_host) {
+			continue;
+		}
+		_dns_server_ping_ip_entry_unlink_locked(entry);
+		pthread_mutex_unlock(&server.ping_ip_pool.lock);
+		return entry;
+	}
+	pthread_mutex_unlock(&server.ping_ip_pool.lock);
+
+	return NULL;
+}
+
+static void _dns_server_ping_ip_detach_by_host(struct ping_host_struct *ping_host, const char *host,
+											   FAST_PING_RESULT result, struct sockaddr *addr, socklen_t addr_len,
+											   unsigned int seqno, int ttl, struct timeval *tv, int error)
+{
+	struct dns_ping_ip_entry *entry = _dns_server_ping_ip_take_entry_by_host(ping_host);
+	if (entry == NULL) {
+		return;
+	}
+
+	_dns_server_ping_ip_waiter_dispatch(&entry->waiters, host != NULL ? host : entry->ip, result, addr, addr_len, seqno,
+										ttl, tv, error);
+	_dns_server_ping_ip_entry_destroy(entry);
+}
+
+void _dns_server_ping_ip_pool_remove_all(void)
+{
+	struct dns_ping_ip_entry *entry = NULL;
+	struct dns_ping_ip_entry *tmp = NULL;
+	LIST_HEAD(entries);
+
+	pthread_mutex_lock(&server.ping_ip_pool.lock);
+	list_for_each_entry_safe(entry, tmp, &server.ping_ip_pool.expire_list, expire)
+	{
+		_dns_server_ping_ip_entry_unlink_locked(entry);
+		list_add_tail(&entry->expire, &entries);
+	}
+	pthread_mutex_unlock(&server.ping_ip_pool.lock);
+
+	list_for_each_entry_safe(entry, tmp, &entries, expire)
+	{
+		list_del_init(&entry->expire);
+		_dns_server_ping_ip_waiter_release(&entry->waiters);
+		_dns_server_ping_ip_entry_destroy(entry);
+	}
 }
 
 static void _dns_server_ping_result(struct ping_host_struct *ping_host, const char *host, FAST_PING_RESULT result,
@@ -50,9 +305,15 @@ static void _dns_server_ping_result(struct ping_host_struct *ping_host, const ch
 		return;
 	}
 
+	if (ping_host != NULL) {
+		_dns_server_ping_ip_detach_by_host(ping_host, host, result, addr, addr_len, seqno, ttl, tv, error);
+	}
+
 	last_rtt = request->ping_time;
 	if (result == PING_RESULT_END) {
-		_fast_ping_stop_task(ping_host);
+		if (ping_host != NULL) {
+			_fast_ping_stop_task(ping_host);
+		}
 		return;
 	} else if (result == PING_RESULT_TIMEOUT) {
 		tlog(TLOG_DEBUG, "ping %s timeout", host);
@@ -140,6 +401,16 @@ out:
 static int _dns_server_ping(struct dns_request *request, PING_TYPE type, char *ip, int timeout)
 {
 	struct ping_host_struct *ping_host = NULL;
+	int ret = 0;
+	int err = 0;
+
+	ret = _dns_server_ping_ip_attach_existing(ip, type, request);
+	if (ret > 0) {
+		return 0;
+	}
+	if (ret < 0) {
+		return -1;
+	}
 
 	ping_host = _fast_ping_create(type, ip, 1, 0, timeout, _dns_server_ping_result, request,
 								  _dns_server_ping_userptr_get, _dns_server_ping_userptr_put);
@@ -147,7 +418,19 @@ static int _dns_server_ping(struct dns_request *request, PING_TYPE type, char *i
 		return -1;
 	}
 
+	ret = _dns_server_ping_ip_add_or_attach(ip, type, ping_host, request);
+	if (ret < 0) {
+		_fast_ping_release_handle(ping_host);
+		return -1;
+	}
+	if (ret > 0) {
+		_fast_ping_release_handle(ping_host);
+		return 0;
+	}
+
 	if (_fast_ping_activate(ping_host) != 0) {
+		err = errno;
+		_dns_server_ping_ip_detach_by_host(ping_host, NULL, PING_RESULT_ERROR, NULL, 0, 0, 0, NULL, err);
 		_fast_ping_release_handle(ping_host);
 		return -1;
 	}

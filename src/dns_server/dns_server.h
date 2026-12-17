@@ -424,6 +424,13 @@ struct dns_request {
 	int query_time;
 };
 
+struct dns_ping_ip_pool {
+	pthread_mutex_t lock;
+	DECLARE_HASHTABLE(map, 16);
+	struct list_head expire_list;
+	int num;
+};
+
 /* dns server data */
 struct dns_server {
 	atomic_t run;
@@ -443,6 +450,8 @@ struct dns_server {
 	atomic_t tls_handshaking_num;
 	/* TLS handshakes already started in the current epoll event batch. */
 	int tls_handshake_num_in_loop;
+
+	struct dns_ping_ip_pool ping_ip_pool;
 
 	DECLARE_HASHTABLE(request_pending, 12);
 	pthread_mutex_t request_pending_lock;
