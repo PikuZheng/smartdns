@@ -22,13 +22,21 @@
 #include "smartdns/dns.h"
 #include "smartdns/util.h"
 #include "gtest/gtest.h"
+#include <atomic>
+#include <cerrno>
+#include <cstdlib>
+#include <fcntl.h>
 #include <fstream>
+#include <memory>
+#include <mutex>
+#include <openssl/ssl.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <thread>
 #include <unistd.h>
 #include <cstring>
-#include <thread>
 #include <vector>
 #include <string>
 
@@ -709,4 +717,311 @@ log-level error
 
 	upstream_thread.join();
 	close(udp_fd);
+}
+
+namespace {
+
+const char *HTTP1_4096_CERT = "/tmp/smartdns-http1-4096-cert.pem";
+const char *HTTP1_4096_KEY = "/tmp/smartdns-http1-4096-key.pem";
+
+bool EnsureHTTP14096Cert()
+{
+	if (access(HTTP1_4096_CERT, F_OK) == 0 && access(HTTP1_4096_KEY, F_OK) == 0) {
+		return true;
+	}
+	return generate_cert_key(HTTP1_4096_KEY, HTTP1_4096_CERT, NULL, "IP:127.0.0.1", 1) == 0;
+}
+
+/* Build a valid DNS response of exactly 4096 wire bytes from a DNS query. */
+bool BuildExact4096Response(const std::vector<uint8_t> &query, std::vector<uint8_t> *response)
+{
+	if (query.size() < 12) {
+		return false;
+	}
+	size_t q_end = 12;
+	while (q_end < query.size() && query[q_end] != 0) {
+		q_end += 1 + query[q_end];
+	}
+	if (q_end + 5 > query.size()) {
+		return false;
+	}
+	q_end += 5;
+
+	std::vector<uint8_t> resp(DNS_IN_PACKSIZE, 0);
+	memcpy(resp.data(), query.data(), 2);
+	resp[2] = 0x81;
+	resp[3] = 0x80;
+	resp[5] = 1;
+	resp[7] = 16;
+	memcpy(resp.data() + 12, query.data() + 12, q_end - 12);
+
+	size_t pos = q_end;
+	size_t remain = DNS_IN_PACKSIZE - pos;
+	for (int i = 0; i < 16; i++) {
+		size_t rr_total = (i < 15) ? (remain / (16 - i)) : remain;
+		size_t rdlen = rr_total - 12;
+		size_t txt_len = rdlen - 1;
+		resp[pos++] = 0xc0;
+		resp[pos++] = 0x0c;
+		resp[pos++] = 0x00;
+		resp[pos++] = 0x10;
+		resp[pos++] = 0x00;
+		resp[pos++] = 0x01;
+		resp[pos++] = 0x00;
+		resp[pos++] = 0x00;
+		resp[pos++] = 0x00;
+		resp[pos++] = 60;
+		resp[pos++] = (rdlen >> 8) & 0xff;
+		resp[pos++] = rdlen & 0xff;
+		resp[pos++] = (uint8_t)txt_len;
+		memset(resp.data() + pos, 'a', txt_len);
+		pos += txt_len;
+		remain -= rr_total;
+	}
+	response->swap(resp);
+	return pos == DNS_IN_PACKSIZE;
+}
+
+/* Minimal TLS HTTP/1.1 DoH upstream that always answers with a 4096-byte DNS body. */
+class RawHTTP1DoHUpstream
+{
+  public:
+	~RawHTTP1DoHUpstream() { Stop(); }
+
+	bool Start(int port)
+	{
+		if (!EnsureHTTP14096Cert()) {
+			last_error_ = "generate cert failed";
+			return false;
+		}
+		ctx_ = SSL_CTX_new(TLS_server_method());
+		if (ctx_ == nullptr || SSL_CTX_use_certificate_file(ctx_, HTTP1_4096_CERT, SSL_FILETYPE_PEM) != 1 ||
+			SSL_CTX_use_PrivateKey_file(ctx_, HTTP1_4096_KEY, SSL_FILETYPE_PEM) != 1) {
+			last_error_ = "load cert failed";
+			return false;
+		}
+		SSL_CTX_set_alpn_select_cb(ctx_, AlpnCallback, nullptr);
+
+		fd_ = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+		if (fd_ < 0) {
+			last_error_ = "socket failed";
+			return false;
+		}
+		int yes = 1;
+		setsockopt(fd_, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+		struct sockaddr_in addr = {};
+		addr.sin_family = AF_INET;
+		addr.sin_port = htons(port);
+		addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		if (bind(fd_, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(fd_, 8) != 0) {
+			last_error_ = "bind/listen failed";
+			return false;
+		}
+		run_ = true;
+		thread_ = std::thread(&RawHTTP1DoHUpstream::Run, this);
+		return true;
+	}
+
+	void Stop()
+	{
+		run_ = false;
+		if (fd_ >= 0) {
+			shutdown(fd_, SHUT_RDWR);
+		}
+		if (thread_.joinable()) {
+			thread_.join();
+		}
+		for (auto &t : clients_) {
+			if (t.joinable()) {
+				t.join();
+			}
+		}
+		clients_.clear();
+		if (fd_ >= 0) {
+			close(fd_);
+			fd_ = -1;
+		}
+		if (ctx_ != nullptr) {
+			SSL_CTX_free(ctx_);
+			ctx_ = nullptr;
+		}
+	}
+
+	int RequestCount() const { return request_count_.load(); }
+	const std::string &LastError() const { return last_error_; }
+
+  private:
+	static int AlpnCallback(SSL *, const unsigned char **out, unsigned char *outlen, const unsigned char *in,
+							unsigned int inlen, void *)
+	{
+		static const unsigned char h1[] = {'h', 't', 't', 'p', '/', '1', '.', '1'};
+		for (unsigned int i = 0; i + 1 <= inlen;) {
+			unsigned int len = in[i++];
+			if (i + len > inlen) {
+				break;
+			}
+			if (len == sizeof(h1) && memcmp(in + i, h1, sizeof(h1)) == 0) {
+				*out = h1;
+				*outlen = sizeof(h1);
+				return SSL_TLSEXT_ERR_OK;
+			}
+			i += len;
+		}
+		return SSL_TLSEXT_ERR_NOACK;
+	}
+
+	bool Accept(SSL *ssl, int cfd)
+	{
+		for (int i = 0; i < 300 && run_; i++) {
+			int ret = SSL_accept(ssl);
+			if (ret == 1) {
+				return true;
+			}
+			int err = SSL_get_error(ssl, ret);
+			if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) {
+				return false;
+			}
+			struct pollfd pfd = {cfd, (short)(err == SSL_ERROR_WANT_WRITE ? POLLOUT : POLLIN), 0};
+			poll(&pfd, 1, 10);
+		}
+		return false;
+	}
+
+	void HandleClient(int cfd)
+	{
+		SSL *ssl = SSL_new(ctx_);
+		if (ssl == nullptr) {
+			close(cfd);
+			return;
+		}
+		SSL_set_fd(ssl, cfd);
+		if (!Accept(ssl, cfd)) {
+			SSL_free(ssl);
+			close(cfd);
+			return;
+		}
+
+		std::string req;
+		char buf[4096];
+		size_t header_end = std::string::npos;
+		size_t content_length = 0;
+		bool complete = false;
+		for (int i = 0; i < 300 && run_; i++) {
+			int n = SSL_read(ssl, buf, sizeof(buf));
+			if (n > 0) {
+				req.append(buf, n);
+				if (header_end == std::string::npos) {
+					header_end = req.find("\r\n\r\n");
+					if (header_end != std::string::npos) {
+						size_t p = req.find("Content-Length:");
+						if (p != std::string::npos) {
+							p += sizeof("Content-Length:") - 1;
+							while (p < req.size() && req[p] == ' ') {
+								p++;
+							}
+							content_length = strtoul(req.c_str() + p, nullptr, 10);
+						}
+					}
+				}
+				if (header_end != std::string::npos && req.size() >= header_end + 4 + content_length) {
+					complete = true;
+					break;
+				}
+				continue;
+			}
+			int err = SSL_get_error(ssl, n);
+			if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+				struct pollfd pfd = {cfd, POLLIN, 0};
+				poll(&pfd, 1, 10);
+				continue;
+			}
+			break;
+		}
+
+		if (complete) {
+			std::vector<uint8_t> query(req.data() + header_end + 4, req.data() + header_end + 4 + content_length);
+			std::vector<uint8_t> body;
+			if (BuildExact4096Response(query, &body)) {
+				std::string resp = "HTTP/1.1 200 OK\r\n"
+								   "Content-Type: application/dns-message\r\n"
+								   "Content-Length: 4096\r\n"
+								   "\r\n";
+				resp.append(reinterpret_cast<const char *>(body.data()), body.size());
+				size_t sent = 0;
+				while (sent < resp.size()) {
+					int n = SSL_write(ssl, resp.data() + sent, resp.size() - sent);
+					if (n > 0) {
+						sent += n;
+						continue;
+					}
+					int err = SSL_get_error(ssl, n);
+					if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+						struct pollfd pfd = {cfd, POLLOUT, 0};
+						poll(&pfd, 1, 10);
+						continue;
+					}
+					break;
+				}
+				if (sent == resp.size()) {
+					request_count_++;
+				}
+			} else {
+				last_error_ = "build response failed";
+			}
+		} else {
+			last_error_ = "read request failed";
+		}
+		SSL_free(ssl);
+		close(cfd);
+	}
+
+	void Run()
+	{
+		while (run_) {
+			struct pollfd pfd = {fd_, POLLIN, 0};
+			if (poll(&pfd, 1, 100) <= 0 || !(pfd.revents & POLLIN)) {
+				continue;
+			}
+			int cfd = accept4(fd_, nullptr, nullptr, SOCK_CLOEXEC);
+			if (cfd < 0) {
+				continue;
+			}
+			std::lock_guard<std::mutex> lock(clients_lock_);
+			clients_.emplace_back(&RawHTTP1DoHUpstream::HandleClient, this, cfd);
+		}
+	}
+
+	int fd_ = -1;
+	SSL_CTX *ctx_ = nullptr;
+	std::thread thread_;
+	std::mutex clients_lock_;
+	std::vector<std::thread> clients_;
+	std::atomic<bool> run_{false};
+	std::atomic<int> request_count_{0};
+	std::string last_error_;
+};
+
+} // namespace
+
+TEST(HTTP_DNS, Exact4096BodyResponse)
+{
+	RawHTTP1DoHUpstream upstream;
+	ASSERT_TRUE(upstream.Start(60193)) << upstream.LastError();
+
+	smartdns::Server server;
+	server.Start(R"""(bind [::]:61193
+server https://127.0.0.1:60193/dns-query -no-check-certificate -alpn http/1.1
+speed-check-mode none
+log-level error
+)""");
+
+	usleep(300000);
+
+	smartdns::Client client;
+	ASSERT_TRUE(client.Query("example.com", 61193)) << client.GetResult();
+	EXPECT_EQ(client.GetStatus(), "NOERROR");
+	ASSERT_GE(client.GetAnswerNum(), 1);
+	EXPECT_EQ(upstream.RequestCount(), 1) << upstream.LastError();
+
+	server.Stop();
 }
