@@ -1377,12 +1377,22 @@ int _dns_server_parser_request(struct dns_request *request, struct dns_packet *p
 				continue;
 			}
 
-			timeout_sec = idle_timeout / 10;
+			/* RFC 7828: TCP keepalive applies only to TCP and TLS connections. */
+			if (request->conn->type != DNS_CONN_TYPE_TCP_CLIENT &&
+				request->conn->type != DNS_CONN_TYPE_TLS_CLIENT) {
+				continue;
+			}
+
+			timeout_sec = idle_timeout / 10; /* timeout_sec=0 if idle_timeout between 1 and 9 */
 			if (dns_conf.tcp_idle_time > 0 && timeout_sec > dns_conf.tcp_idle_time) {
 				timeout_sec = dns_conf.tcp_idle_time;
+			/* PikuZheg: Personally I accept `timeout_sec > 300` and the configuration of `tcp_idle_time` should be unambiguous
 			} else if (dns_conf.tcp_idle_time <= 0 && timeout_sec > 300) {
 				timeout_sec = 300;
+			*/
 			}
+
+			request->tcp_keepalive_timeout = timeout_sec * 10;
 
 			tlog(TLOG_DEBUG, "set tcp connection timeout to %d", timeout_sec);
 			_dns_server_update_request_connection_timeout(request->conn, timeout_sec);
