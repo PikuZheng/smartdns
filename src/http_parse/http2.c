@@ -1748,23 +1748,33 @@ static int _http2_process_settings_frame(struct http2_ctx *ctx, const uint8_t *d
 		}
 	}
 
-	/* Process settings */
+	/* RFC 7540 Section 6.5.3 requires SETTINGS values to be processed in the
+	 * order they appear and forbids frame processing between values. Duplicate
+	 * identifiers are not forbidden; each setting is a scalar and no frame is
+	 * processed between entries, so the final state determined by the last
+	 * occurrence is the RFC-compliant result. Every value is still validated in
+	 * wire order; unsupported identifiers are ignored. Effective values are
+	 * applied once, in the order of their last occurrence. */
+	struct http2_settings_entry {
+		uint16_t id;
+		uint32_t value;
+		int order;
+	} entries[HTTP2_MAX_SETTINGS_ENTRIES];
+
 	int offset = 0;
+	int entry_order = 0;
+	int entry_count = 0;
 	while (offset + 6 <= len) {
 		uint16_t id = (data[offset] << 8) | data[offset + 1];
 		uint32_t value = read_uint32(data + offset + 2);
 		offset += 6;
+		int order = entry_order++;
+		int index = -1;
 
 		switch (id) {
 		case HTTP2_SETTINGS_HEADER_TABLE_SIZE:
 			if (value > HTTP2_MAX_HEADER_TABLE_SIZE) {
 				value = HTTP2_MAX_HEADER_TABLE_SIZE;
-			}
-			if (value != ctx->encoder.max_dynamic_table_size) {
-				if (value < ctx->encoder_pending_min_size) {
-					ctx->encoder_pending_min_size = value;
-				}
-				hpack_resize_dynamic_table(&ctx->encoder, value);
 			}
 			break;
 		case HTTP2_SETTINGS_ENABLE_PUSH:
@@ -1778,16 +1788,73 @@ static int _http2_process_settings_frame(struct http2_ctx *ctx, const uint8_t *d
 				ctx->status = HTTP2_ERR_PROTOCOL;
 				return -1;
 			}
-			break;
-		case HTTP2_SETTINGS_MAX_CONCURRENT_STREAMS:
-			ctx->peer_max_concurrent_streams = value;
-			break;
+			continue;
 		case HTTP2_SETTINGS_INITIAL_WINDOW_SIZE:
 			if (value > INT_MAX) {
 				_http2_send_goaway(ctx, 0, HTTP2_RST_FLOW_CONTROL_ERROR, NULL, 0);
 				ctx->status = HTTP2_ERR_PROTOCOL;
 				return -1;
 			}
+			break;
+		case HTTP2_SETTINGS_MAX_FRAME_SIZE:
+			if (value < 16384 || value > 16777215) {
+				_http2_send_goaway(ctx, 0, HTTP2_RST_PROTOCOL_ERROR, NULL, 0);
+				ctx->status = HTTP2_ERR_PROTOCOL;
+				return -1;
+			}
+			break;
+		case HTTP2_SETTINGS_MAX_CONCURRENT_STREAMS:
+		case HTTP2_SETTINGS_MAX_HEADER_LIST_SIZE:
+			break;
+		default:
+			continue;
+		}
+
+		for (int i = 0; i < entry_count; i++) {
+			if (entries[i].id == id) {
+				index = i;
+				break;
+			}
+		}
+		if (index < 0) {
+			index = entry_count++;
+			entries[index].id = id;
+		}
+		entries[index].value = value;
+		entries[index].order = order;
+	}
+
+	for (int i = 0; i < entry_count; i++) {
+		int min = i;
+		for (int j = i + 1; j < entry_count; j++) {
+			if (entries[j].order < entries[min].order) {
+				min = j;
+			}
+		}
+		if (min != i) {
+			struct http2_settings_entry tmp = entries[i];
+			entries[i] = entries[min];
+			entries[min] = tmp;
+		}
+	}
+
+	for (int i = 0; i < entry_count; i++) {
+		uint16_t id = entries[i].id;
+		uint32_t value = entries[i].value;
+
+		switch (id) {
+		case HTTP2_SETTINGS_HEADER_TABLE_SIZE:
+			if (value != ctx->encoder.max_dynamic_table_size) {
+				if (value < ctx->encoder_pending_min_size) {
+					ctx->encoder_pending_min_size = value;
+				}
+				hpack_resize_dynamic_table(&ctx->encoder, value);
+			}
+			break;
+		case HTTP2_SETTINGS_MAX_CONCURRENT_STREAMS:
+			ctx->peer_max_concurrent_streams = value;
+			break;
+		case HTTP2_SETTINGS_INITIAL_WINDOW_SIZE:
 			{
 				int delta = (int)value - ctx->send_initial_window_size;
 				ctx->send_initial_window_size = (int)value;
@@ -1807,11 +1874,6 @@ static int _http2_process_settings_frame(struct http2_ctx *ctx, const uint8_t *d
 			}
 			break;
 		case HTTP2_SETTINGS_MAX_FRAME_SIZE:
-			if (value < 16384 || value > 16777215) {
-				_http2_send_goaway(ctx, 0, HTTP2_RST_PROTOCOL_ERROR, NULL, 0);
-				ctx->status = HTTP2_ERR_PROTOCOL;
-				return -1;
-			}
 			ctx->peer_max_frame_size = value;
 			break;
 		case HTTP2_SETTINGS_MAX_HEADER_LIST_SIZE:
