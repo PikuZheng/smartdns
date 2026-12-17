@@ -545,7 +545,8 @@ int qpack_huffman_decode(const uint8_t *bytes, const uint8_t *bytes_max, uint8_t
 	int bits_in = 0;
 	size_t decoded_index = 0;
 	int index = 0;
-	int was_all_ones = 1;
+	int invalid_padding = 0;
+	int trailing_ones = 0;
 
 	while (1) {
 		int bit;
@@ -569,23 +570,27 @@ int qpack_huffman_decode(const uint8_t *bytes, const uint8_t *bytes_max, uint8_t
 			bits_in--;
 			if (bit) {
 				index += _qpack_huffman_val[index];
+				trailing_ones++;
 			} else {
 				index++;
-				was_all_ones = 0;
+				invalid_padding = 1;
+				trailing_ones = 0;
 			}
 			if (index >= 512) {
+				ret = -1;
 				break;
 			}
 		} else if (decoded_index < max_decoded) {
 			decoded[decoded_index++] = _qpack_huffman_val[index];
 			index = 0;
-			was_all_ones = 1;
+			invalid_padding = 0;
+			trailing_ones = 0;
 		} else {
 			return -1;
 		}
 	}
 
-	if (!was_all_ones) {
+	if (invalid_padding || trailing_ones > 7) {
 		ret = -1;
 	}
 
