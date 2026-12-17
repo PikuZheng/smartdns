@@ -1316,7 +1316,7 @@ int dns_SVCB_add_raw(struct dns_rr_nested *svcparam, unsigned short key, unsigne
 		return -1;
 	}
 
-	if (dns_add_rr_nested_memcpy(svcparam, value, len) != 0) {
+	if (len > 0 && dns_add_rr_nested_memcpy(svcparam, value, len) != 0) {
 		return -1;
 	}
 	return 0;
@@ -2506,18 +2506,22 @@ static int _dns_decode_SVCB_HTTPS(struct dns_context *context, const char *domai
 	}
 
 	while (context->ptr - start < rr_len) {
-		if (_dns_left_len(context) < 4) {
+		if (_dns_left_len(context) < 4 || rr_len - (context->ptr - start) < 4) {
 			tlog(TLOG_WARN, "data length is invalid, %d:%d", _dns_left_len(context),
 				 (int)(context->ptr - context->data));
-			return -1;
+			goto errout;
 		}
 		key = _dns_read_short(&context->ptr);
 		value_len = _dns_read_short(&context->ptr);
 		value = context->ptr;
 
+		if (value_len > rr_len - (context->ptr - start)) {
+			tlog(TLOG_WARN, "svcParam value length exceeds rdata, key = %d, value_len = %d", key, value_len);
+			goto errout;
+		}
 		if (_dns_left_len(context) < value_len) {
 			tlog(TLOG_ERROR, "read https data failed, svcParam key = %d, https_len = %d", key, value_len);
-			return -1;
+			goto errout;
 		}
 
 		switch (key) {
@@ -2529,7 +2533,7 @@ static int _dns_decode_SVCB_HTTPS(struct dns_context *context, const char *domai
 		case DNS_HTTPS_T_ECH:
 		case DNS_HTTPS_T_IPV6HINT: {
 			if (dns_SVCB_add_raw(&param, key, value, value_len) != 0) {
-				return -1;
+				goto errout;
 			}
 		} break;
 		default:
@@ -2542,10 +2546,14 @@ static int _dns_decode_SVCB_HTTPS(struct dns_context *context, const char *domai
 
 	/* Use unified end function */
 	if (dns_add_SVCB_end(&param) != 0) {
-		return -1;
+		goto errout;
 	}
 
 	return 0;
+
+errout:
+	param.context.ptr = param.rr_start;
+	return -1;
 }
 
 static int _dns_decode_qd(struct dns_context *context)
