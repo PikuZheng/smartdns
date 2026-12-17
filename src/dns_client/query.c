@@ -293,6 +293,26 @@ int _dns_client_query_sent_server_add(struct dns_query_struct *query, struct dns
 	return 0;
 }
 
+void _dns_client_query_sent_server_del(struct dns_query_struct *query, struct dns_server_info *server)
+{
+	uint32_t key = jhash((const void *)&server, sizeof(server), 0);
+	struct dns_query_sent_server *sent_server = NULL;
+	struct hlist_node *tmp = NULL;
+
+	pthread_mutex_lock(&query->lock);
+	hash_for_each_possible_safe(query->sent_server_map, sent_server, tmp, node, key)
+	{
+		if (sent_server->server != server) {
+			continue;
+		}
+
+		hash_del(&sent_server->node);
+		free(sent_server);
+		break;
+	}
+	pthread_mutex_unlock(&query->lock);
+}
+
 int _dns_client_query_sent_server_check(struct dns_query_struct *query, struct dns_server_info *server)
 {
 	int ret = 0;

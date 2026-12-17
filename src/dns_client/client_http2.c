@@ -56,6 +56,18 @@ static int _dns_client_http2_is_conn_error(int err)
 	}
 }
 
+/* Drop request bytes that were buffered but never committed to an HTTP/2
+ * stream. Zeroing the payload avoids leaving stale DNS data in the stream. */
+static void _dns_client_http2_discard_send_buff(struct dns_conn_stream *stream)
+{
+	if (stream == NULL || stream->send_buff.len <= 0) {
+		return;
+	}
+
+	memset(stream->send_buff.data, 0, stream->send_buff.len);
+	stream->send_buff.len = 0;
+}
+
 static int _dns_client_http2_send_result_from_errno(struct dns_server_info *server_info, const char *action, int err)
 {
 	int ret = DNS_CLIENT_HTTP2_STREAM_SEND_ERROR;
@@ -285,6 +297,9 @@ static int _dns_client_handle_buffered_http2_send_result(struct dns_server_info 
 	if (send_ret < 0) {
 		struct dns_query_struct *query = _dns_client_http2_detach_stream(server_info, target_stream, 1);
 		if (query != NULL) {
+			/* The stream never reached the server, so drop the ownership
+			 * registered before buffering as well. */
+			_dns_client_query_sent_server_del(query, server_info);
 			/* The timeout path retries without feeding a failed send back into this drain. */
 			_dns_client_http2_settle_query(query, 0);
 			_dns_client_query_release(query);
@@ -356,6 +371,7 @@ static int _dns_client_http2_pending_data(struct dns_conn_stream *stream, struct
 	if (server_info->fd <= 0) {
 		pthread_mutex_unlock(&server_info->lock);
 		errno = ECONNRESET;
+		_dns_client_http2_discard_send_buff(stream);
 		goto errout;
 	}
 
@@ -385,7 +401,9 @@ static int _dns_client_http2_pending_data(struct dns_conn_stream *stream, struct
 
 	return 0;
 errout_put:
-	/* Clean up stream on error */
+	/* Clean up stream on error. The request was never submitted, so drop its
+	 * buffered body before the stream is released. */
+	_dns_client_http2_discard_send_buff(stream);
 	pthread_mutex_lock(&server_info->lock);
 	if (!list_empty(&stream->server_list)) {
 		list_del_init(&stream->server_list);
@@ -410,16 +428,30 @@ int _dns_client_send_http2(struct dns_server_info *server_info, struct dns_query
 						   unsigned short len)
 {
 	struct dns_conn_stream *stream = NULL;
-	/* The client thread opens streams after the query has been registered. */
+	int ret = 0;
+
+	/* Register ownership before the client thread can flush this buffered
+	 * request on an already-connected HTTP/2 session. */
+	if (_dns_client_query_sent_server_add(query, server_info) != 0) {
+		return -1;
+	}
+
 	stream = _dns_client_conn_stream_new();
 	if (stream == NULL) {
 		tlog(TLOG_ERROR, "malloc memory failed for http2 stream.");
+		_dns_client_query_sent_server_del(query, server_info);
 		return -1;
 	}
 	stream->type = DNS_SERVER_HTTPS;
 
-	int ret = _dns_client_http2_pending_data(stream, server_info, query, packet, len);
+	ret = _dns_client_http2_pending_data(stream, server_info, query, packet, len);
 	_dns_client_conn_stream_put(stream);
+	if (ret != 0) {
+		/* Nothing was submitted to the client worker: undo the ownership
+		 * registration so no stale mapping is left behind. */
+		_dns_client_query_sent_server_del(query, server_info);
+	}
+
 	return ret;
 }
 

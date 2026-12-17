@@ -399,7 +399,8 @@ static int _dns_client_send_one_packet(struct dns_server_info *server_info, stru
 		break;
 	}
 
-	/* Only responses from a server we actually sent this query to may be used. */
+	/* Only responses from a server we actually sent this query to may be used.
+	 * HTTP/2 already registers ownership before buffering; add() is idempotent. */
 	if (_dns_client_query_sent_server_add(query, server_info) != 0) {
 		atomic_dec(&query->dns_request_sent);
 		return -1;
