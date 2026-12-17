@@ -369,8 +369,17 @@ static X509 *_generate_smartdns_cert(EVP_PKEY *pkey, X509 *issuer_cert, EVP_PKEY
 
 	X509_set_version(cert, 2);
 	ASN1_INTEGER_set(X509_get_serialNumber(cert), rand());
+#if OPENSSL_VERSION_NUMBER >= 0x10100000L
+	/* Since OpenSSL 1.1.0 X509_get_notBefore()/X509_get_notAfter() return a
+	 * const ASN1_TIME *, and on 4.0 they are read-only, so use the mutable
+	 * accessors that X509_gmtime_adj() requires (which only exist on 1.1.0+).
+	 * On 1.0.x the original accessors are mutable, so the #else branch is used. */
+	X509_gmtime_adj(X509_getm_notBefore(cert), 0);
+	X509_gmtime_adj(X509_getm_notAfter(cert), days * 24 * 3600);
+#else
 	X509_gmtime_adj(X509_get_notBefore(cert), 0);
 	X509_gmtime_adj(X509_get_notAfter(cert), days * 24 * 3600);
+#endif
 
 	X509_set_pubkey(cert, pkey);
 
