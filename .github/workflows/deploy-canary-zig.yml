@@ -259,8 +259,6 @@ jobs:
       - name: rebuild-smartdns-static
         run: |
           cd ${{ github.workspace }}
-          rm ${{ github.workspace }}/build/* || true
-          mkdir -p ${{ github.workspace }}/build || true
           rm docker-openssl.sh || true
           cat >> docker-openssl.sh << EOF
           apk add perl make coreutils tar pkgconfig dpkg binutils autoconf zig
