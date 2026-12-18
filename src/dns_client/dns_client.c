@@ -315,6 +315,14 @@ static int _dns_client_send_one_packet(struct dns_server_info *server_info, stru
 	errno = 0;
 	server_info->send_tick = get_tick_count();
 
+	/* Register ownership before sending. A fast upstream may answer before
+	 * sendto() returns; the receive thread must already accept that answer.
+	 * add() is idempotent, so HTTP/2's own registration is harmless. */
+	if (_dns_client_query_sent_server_add(query, server_info) != 0) {
+		atomic_dec(&query->dns_request_sent);
+		return -1;
+	}
+
 	while (1) {
 		switch (server_info->type) {
 		case DNS_SERVER_UDP:
@@ -378,6 +386,7 @@ static int _dns_client_send_one_packet(struct dns_server_info *server_info, stru
 						continue;
 					}
 				}
+				_dns_client_query_sent_server_del(query, server_info);
 				atomic_dec(&query->dns_request_sent);
 				return -1;
 			}
@@ -393,17 +402,11 @@ static int _dns_client_send_one_packet(struct dns_server_info *server_info, stru
 				server_info->prohibit = 1;
 			}
 
+			_dns_client_query_sent_server_del(query, server_info);
 			atomic_dec(&query->dns_request_sent);
 			return -1;
 		}
 		break;
-	}
-
-	/* Only responses from a server we actually sent this query to may be used.
-	 * HTTP/2 already registers ownership before buffering; add() is idempotent. */
-	if (_dns_client_query_sent_server_add(query, server_info) != 0) {
-		atomic_dec(&query->dns_request_sent);
-		return -1;
 	}
 
 	time(&server_info->last_send);
