@@ -416,7 +416,11 @@ impl DB {
     pub fn open(&self, settings_path: &str, log_path: &str) -> Result<(), Box<dyn Error>> {
         self.apply_system_backup(settings_path);
         self.split_old_file(settings_path, log_path)?;
-        drop(self.open_file(settings_path)?);
+        // ATTACH opens the settings file. Only create and initialize it here
+        // when it is missing, instead of opening it on every start.
+        if !Path::new(settings_path).exists() {
+            drop(self.open_file(settings_path)?);
+        }
 
         let mut conn = self.conn.lock().unwrap();
         let log_conn = self.open_log(log_path);
