@@ -462,7 +462,7 @@ impl DataStats {
             rx = _rx.take().unwrap();
         }
 
-        this.clone().update_stats().await;
+        // Expired logs are removed by the first hourly tick, not at startup.
         let start: Instant = Instant::now() + Duration::from_secs(utils::seconds_until_next_hour());
         let mut hour_timer = interval_at(start, Duration::from_secs(60 * 60));
         let mut second_timer = interval_at(Instant::now(), Duration::from_secs(1));
