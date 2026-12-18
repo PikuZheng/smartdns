@@ -14,7 +14,6 @@
 #
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
-CURR_DIR=$(cd $(dirname $0);pwd)
 
 VER="`date +"1.%Y.%m.%d-%H%M"`"
 CURR_DIR=$(cd $(dirname $0);pwd)
@@ -68,7 +67,7 @@ build()
 	cp $DOMAIN_FORWARDING_LIST $ROOT/root/etc/smartdns/
 	cp $CURR_DIR/files/etc $ROOT/root/ -af
 	cp $SMARTDNS_UI_LIB $ROOT/root/usr/lib/smartdns_ui.so
-	cp SMARTDNS_Z_LIB $ROOT/root/usr/lib/smartdns/libz.so.1
+	cp $SMARTDNS_Z_LIB $ROOT/root/usr/lib/smartdns/libz.so.1
 	cp $SMARTDNS_OPENSSL_DIR/libcrypto.so.3 $ROOT/root/usr/lib/smartdns/
 	cp $SMARTDNS_OPENSSL_DIR/libssl.so.3 $ROOT/root/usr/lib/smartdns/
 	cp -r $SMARTDNS_WEBUI_DIR/* $ROOT/root/usr/share/smartdns/wwwroot/
@@ -89,9 +88,7 @@ build()
 		echo "Installed-Size: $INST_SIZE" >> $ROOT/control/control
 	fi
 
-	if [ "$STATIC" = "yes" ]; then
-		sed -i "s/Depends:.*/Depends: libc/" $ROOT/control/control
-	fi
+	sed -i -e "s/, *libopenssl *,* */,/g" -e "s/^Depends: *,/Depends:/" -e "s/, *$//" $ROOT/control/control
 
 	cd $ROOT/control
 	chmod +x *
