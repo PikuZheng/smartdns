@@ -1488,11 +1488,12 @@ static int _http2_process_data_frame(struct http2_ctx *ctx, int stream_id, const
 		return _http2_return_discarded_data_credit(ctx, frame_len);
 	}
 
-	/* Limit body buffer to 1MB per stream and connection-level cap to prevent OOM DOS */
-	if (stream->body_buffer_len + len > 1024 * 1024) {
-		http2_send_rst_stream(ctx, stream_id, HTTP2_RST_INTERNAL_ERROR);
-		ctx->status = HTTP2_ERR_PROTOCOL;
-		return -1;
+	/* Limit body buffer to 10KB to prevent OOM DOS. The data processing layer will trim it to 4096B, so there is no need to reserve a large buffer here. */
+	if (stream->body_buffer_len + len > 10 * 1024) {
+		if (_http2_reset_stream(stream, HTTP2_RST_ENHANCE_YOUR_CALM) < 0) {
+			return -1;
+		}
+		return _http2_return_discarded_data_credit(ctx, frame_len);
 	}
 
 	int max_conn_recv_bytes = _http2_get_max_conn_recv_body_bytes(ctx);
@@ -3152,7 +3153,7 @@ static int http2_decompress_data(const uint8_t *compressed, int compressed_len, 
 	z_stream strm;
 	int ret;
 	int window_bits = is_gzip ? (15 + 16) : 15;        /* 15+16 for gzip, 15 for deflate */
-	const int MAX_DECOMPRESSED_SIZE = 1 * 1024 * 1024; /* 10MB limit to prevent DOS */
+	const int MAX_DECOMPRESSED_SIZE = 10 * 1024; /* 10KB limit to prevent DOS */
 
 	/* Allocate initial output buffer */
 	int out_size = safe_buffer_size(compressed_len, 4);

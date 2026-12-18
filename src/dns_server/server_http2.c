@@ -85,6 +85,17 @@ static void _dns_server_http2_process_stream(struct dns_server_conn_tls_client *
 	uint8_t buf[DNS_IN_PACKSIZE];
 	int len = 0;
 
+	const char *content_length = http2_stream_get_header(stream, "content-length");
+	if (content_length != NULL) {
+		char *endptr = NULL;
+		errno = 0;
+		unsigned long value = strtoul(content_length, &endptr, 10);
+		if (endptr != content_length && *endptr == '\0' && errno == 0 && value > DNS_IN_PACKSIZE) {
+			_dns_server_http2_send_response(stream, 413, "text/plain", "Payload Too Large", 17);
+			goto close_out;
+		}
+	}
+
 	/* New h2 connection rejected due to query limit: reply 429 and close the stream. */
 	if (tls_client->tcp.head.query_limit_reject) {
 		tls_client->tcp.head.query_limit_reject = 0;
