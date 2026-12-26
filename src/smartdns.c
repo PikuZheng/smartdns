@@ -61,6 +61,7 @@ typedef enum {
 static int verbose_screen;
 static int exit_status;
 static int exit_restart;
+static volatile sig_atomic_t exit_signal;
 
 static void _help(void)
 {
@@ -755,7 +756,8 @@ static void _smartdns_exit(void)
 
 static void _sig_exit(int signo)
 {
-	tlog(TLOG_INFO, "stop smartdns by signal %d", signo);
+	/* No log here: the signal may have interrupted one. */
+	exit_signal = signo;
 	dns_server_stop();
 }
 
@@ -1235,6 +1237,7 @@ int smartdns_main(int argc, char *argv[])
 	tlog_set_early_printf(1, 1, 1);
 	tlog_reg_early_printf_output_callback(_smartdns_tlog_output_syslog_callback, 1, NULL);
 
+	dns_server_prepare_start();
 	ret = dns_server_load_conf(config_file);
 	if (ret != 0) {
 		fprintf(stderr, "load config failed.\n");
@@ -1321,6 +1324,9 @@ int smartdns_main(int argc, char *argv[])
 
 	smartdns_test_notify(1);
 	ret = _smartdns_run();
+	if (exit_signal != 0) {
+		tlog(TLOG_INFO, "stop smartdns by signal %d", (int)exit_signal);
+	}
 	if (ret == 0 && exit_status != 0) {
 		ret = exit_status;
 	}
@@ -1351,6 +1357,7 @@ int smartdns_server_run(const char *config_file)
 {
 	int ret = -1;
 
+	dns_server_prepare_start();
 	ret = dns_server_load_conf(config_file);
 	if (ret != 0) {
 		fprintf(stderr, "load config failed.\n");

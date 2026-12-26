@@ -68,12 +68,19 @@
 #include <sys/eventfd.h>
 
 static int is_server_init;
+/* A stop during the start must outlast dns_server_init, which resets the server state. */
+static int server_stop_requested;
 struct dns_server server;
 
 static void _dns_server_wakeup_thread(void)
 {
 	uint64_t u = 1;
 	int unused __attribute__((unused));
+
+	if (server.event_fd <= 0) {
+		/* stopped before the wakeup event exists */
+		return;
+	}
 	unused = write(server.event_fd, &u, sizeof(u));
 }
 
@@ -203,6 +210,7 @@ static int dns_server_resolve_callback(const char *domain, dns_result_type rtype
 		}
 
 		ret = _dns_server_process_answer(request, domain, packet, result_flag, &need_passthrouh);
+		_dns_server_process_ip_rule_cname(request);
 		if (ret == 0 && need_passthrouh == 1 && atomic_read(&request->notified) == 0) {
 			/* not supported record, passthrouth */
 			request->passthrough = 1;
@@ -215,7 +223,7 @@ static int dns_server_resolve_callback(const char *domain, dns_result_type rtype
 		tlog(TLOG_ERROR, "request failed, %s", domain);
 		return -1;
 	} else {
-		_dns_server_process_ip_rule_cname(request);
+		_dns_server_ip_rule_cname_query_end(request);
 		_dns_server_query_end(request);
 	}
 
@@ -700,10 +708,10 @@ static void _dns_server_period_run_second(void)
 		dns_server_check_ipv6_ready();
 	}
 
-	if (sec % 60 == 0) {
-		if (dns_server_check_update_hosts() == 0) {
-			tlog(TLOG_INFO, "Update host file data");
-		}
+	/* hosts files can be many and are looked at once a minute, lease files every second */
+	int updated = sec % 60 == 0 ? dns_server_check_update_hosts() : dns_server_check_update_leases();
+	if (updated == 0) {
+		tlog(TLOG_INFO, "Update host file data");
 	}
 
 	_dns_server_save_cache_to_file();
@@ -716,6 +724,7 @@ static void _dns_server_period_run(unsigned int msec)
 	struct dns_request *request = NULL;
 	struct dns_request *tmp = NULL;
 	LIST_HEAD(check_list);
+	LIST_HEAD(cname_list);
 
 	if ((msec % 10) == 0) {
 		_dns_server_period_run_second();
@@ -726,6 +735,12 @@ static void _dns_server_period_run(unsigned int msec)
 	pthread_mutex_lock(&server.request_list_lock);
 	list_for_each_entry_safe(request, tmp, &server.request_list, list)
 	{
+		if (_dns_server_ip_rule_cname_due(request, now)) {
+			_dns_server_request_get(request);
+			list_add_tail(&request->check_list, &cname_list);
+			continue;
+		}
+
 		/* Need to use tcping detection speed */
 		int check_order = request->check_order + 1;
 		if (atomic_read(&request->ip_map_num) == 0 || request->has_soa) {
@@ -740,6 +755,13 @@ static void _dns_server_period_run(unsigned int msec)
 		}
 	}
 	pthread_mutex_unlock(&server.request_list_lock);
+
+	list_for_each_entry_safe(request, tmp, &cname_list, check_list)
+	{
+		_dns_server_ip_rule_cname_timeout(request);
+		list_del_init(&request->check_list);
+		_dns_server_request_release(request);
+	}
 
 	list_for_each_entry_safe(request, tmp, &check_list, check_list)
 	{
@@ -813,6 +835,11 @@ int dns_server_run(void)
 				uint64_t value;
 				int unused __attribute__((unused));
 				unused = read(server.event_fd, &value, sizeof(uint64_t));
+
+				/* A request may have been added while the idle sleep skipped ticks: return to the
+				 * 100ms ticks so its follow-up speed checks are not postponed to the next second. */
+				msec = (get_tick_count() - start_time) / sleep;
+				expect_time = start_time + (msec + 1) * sleep;
 				continue;
 			}
 
@@ -941,6 +968,10 @@ int dns_server_init(void)
 
 	server.epoll_fd = epollfd;
 	atomic_set(&server.run, 1);
+	/* checked after run is set: a stop between the two lines is not lost either */
+	if (__atomic_load_n(&server_stop_requested, __ATOMIC_SEQ_CST)) {
+		atomic_set(&server.run, 0);
+	}
 
 	if (dns_server_start() != 0) {
 		tlog(TLOG_ERROR, "start service failed.\n");
@@ -988,8 +1019,15 @@ errout:
 	return -1;
 }
 
+void dns_server_prepare_start(void)
+{
+	/* a stop of the previous run in this process does not apply to the next one */
+	__atomic_store_n(&server_stop_requested, 0, __ATOMIC_SEQ_CST);
+}
+
 void dns_server_stop(void)
 {
+	__atomic_store_n(&server_stop_requested, 1, __ATOMIC_SEQ_CST);
 	atomic_set(&server.run, 0);
 	_dns_server_wakeup_thread();
 }
