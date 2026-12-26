@@ -66,7 +66,7 @@ build()
 	cp $CUSTOM_CONF $ROOT/root/etc/smartdns/
 	cp $DOMAIN_BLOCK_LIST $ROOT/root/etc/smartdns/
 	cp $DOMAIN_FORWARDING_LIST $ROOT/root/etc/smartdns/
-	cp $CURR_DIR/files/etc $ROOT/root/ -af
+	cp $CURR_DIR/files/. $ROOT/root/ -af
 	cp $SMARTDNS_UI_LIB $ROOT/root/usr/lib/smartdns_ui.so
 	cp $SMARTDNS_DHCP_LIB $ROOT/root/usr/lib/dhcp_server.so || true
 	cp $SMARTDNS_Z_LIB $ROOT/root/usr/lib/smartdns/libz.so.1
