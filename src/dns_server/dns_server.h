@@ -41,6 +41,9 @@ extern "C" {
 #define IPV6_READY_CHECK_TIME 180
 #define DNS_SERVER_TMOUT_TTL (5 * 60)
 #define DNS_SERVER_FAIL_TTL (3)
+/* Wait this long for ip-rules -cname targets, then reply with what is resolved; the reply ttl is short. */
+#define DNS_SERVER_IP_RULE_CNAME_WAIT (500)
+#define DNS_SERVER_IP_RULE_CNAME_TIMEOUT_TTL (5)
 #define DNS_SERVER_SOA_TTL (30)
 #define DNS_SERVER_ADDR_TTL (60)
 #define DNS_CONN_BUFF_SIZE 4096
@@ -49,6 +52,7 @@ extern "C" {
 #define DNS_PING_CHECK_INTERVAL (100)
 #define DNS_PING_RTT_CHECK_THRESHOLD (100 * 10)
 #define DNS_PING_SECOND_TIMEOUT (DNS_REQUEST_MAX_TIMEOUT - DNS_PING_CHECK_INTERVAL)
+#define DNS_SERVER_MAX_CNAME_HOP (16)
 #define SOCKET_IP_TOS (IPTOS_LOWDELAY | IPTOS_RELIABILITY)
 #define SOCKET_PRIORITY (6)
 #define CACHE_AUTO_ENABLE_SIZE (1024 * 1024 * 128)
@@ -240,6 +244,7 @@ struct dns_request_pending_list {
 	unsigned long created;
 	unsigned short qtype;
 	unsigned char edns0_do;
+	int no_ip_rule_cname;
 	char domain[DNS_MAX_CNAME_LEN];
 	uint32_t server_flags;
 	char dns_group_name[DNS_GROUP_NAME_LEN];
@@ -412,9 +417,15 @@ struct dns_request {
 	struct {
 		const char *target;
 		unsigned char ip[DNS_RR_AAAA_LEN];
+		/* The target's addresses already replaced this one. */
+		int resolved;
 	} ip_rule_cname_originals[MAX_IP_NUM];
 	int ip_rule_cname_original_count;
+	int ip_rule_cname_started_count;
 	atomic_t ip_rule_cname_wait;
+	/* Tick after which the client is answered without the unfinished targets, 0 while upstreams still answer. */
+	unsigned long ip_rule_cname_deadline;
+	int ip_rule_cname_timed_out;
 
 	int has_cname_loop;
 
