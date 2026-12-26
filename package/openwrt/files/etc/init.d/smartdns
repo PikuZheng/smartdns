@@ -1309,14 +1309,16 @@ download_file() {
 	[ -z "$filetype" ] && return 0
 
 	echo "download $filetype file $name from $url"
-	[ "$use_proxy" = "1" ] && {
-		proxy="$(uci -q get smartdns.@smartdns[0].proxy_server)"
-		[ ! -z "$proxy" ] && {
-			export http_proxy="$proxy"
-			export https_proxy="$proxy"
+	(
+		[ "$use_proxy" = "1" ] && {
+			proxy="$(uci -q get smartdns.@smartdns[0].proxy_server)"
+			[ ! -z "$proxy" ] && {
+				export http_proxy="$proxy"
+				export https_proxy="$proxy"
+			}
 		}
-	}
-	wget --timeout 120 -q -O "$SMARTDNS_DOWNLOAD_TMP_DIR/$name" "$url"
+		wget --timeout 120 -q -O "$SMARTDNS_DOWNLOAD_TMP_DIR/$name" "$url"
+	)
 	if [ $? -ne 0 ]; then
 		echo "download file $name failed"
 		return 1
