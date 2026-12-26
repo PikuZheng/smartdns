@@ -248,9 +248,11 @@ jobs:
           fi
           make -C /workdir clean
           make -C /workdir all -j$(nproc) VER=${{needs.get-version.outputs.CUR_VERSION}}-canary EXTRA_CFLAGS="-UHAVE_UNWIND_BACKTRACE"
+          make -C /workdir/plugin/dhcp_server
           #zig objcopy --strip-all /workdir/src/smartdns || true
           EOF
           docker run -i --rm -v ${{ github.workspace }}:/workdir alpine:3.24 sh /workdir/docker-openssl.sh
+          cp ${{ github.workspace }}/plugin/dhcp_server/dhcp_server.so ${{ github.workspace }}/build/dhcp_server-$GOARCH.so
       - name: release ipk
         run: |
           cd ${{ github.workspace }}/package/openwrt
