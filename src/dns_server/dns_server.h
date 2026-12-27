@@ -133,6 +133,7 @@ struct local_addr_cache_item {
 struct local_addr_cache {
 	radix_tree_t *addr;
 	int fd_netlink;
+	int changed;
 };
 
 struct dns_conn_buf {
@@ -152,6 +153,8 @@ struct dns_server_conn_head {
 	struct nftset_ipset_rules *ipset_nftset_rule;
 	int close_after_send;
 	int query_limit_reject;
+	/* Index of the interface a listener is bound to. */
+	unsigned int ifindex;
 };
 
 struct dns_server_post_context {
