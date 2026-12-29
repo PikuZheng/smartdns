@@ -461,8 +461,17 @@ function addServerOptions(s, owner) {
 	// mark
 	o = s.taboption("advanced", form.Value, "set_mark", _("Marking Packets"),
 		_("Set mark on packets."))
-	o.datatype = "uinteger"
 	o.modalonly = true;
+	o.validate = function (section_id, value) {
+		if (value === "")
+			return true;
+		if (!(/^(0[xX][0-9a-fA-F]+|[0-9]+)$/).test(value))
+			return _("Mark format error, must be decimal or 0x hex.");
+		var num = Number(value);
+		if (!isFinite(num) || num < 0 || num > 0xffffffff)
+			return _("Mark value out of range (0 - 0xffffffff).");
+		return true;
+	};
 
 	// use proxy
 	o = s.taboption("advanced", form.Flag, "use_proxy", _("Use Proxy"),
