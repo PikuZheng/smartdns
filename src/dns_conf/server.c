@@ -23,7 +23,10 @@
 #include "server_group.h"
 #include "smartdns/util.h"
 
+#include <ctype.h>
+#include <errno.h>
 #include <getopt.h>
+#include <limits.h>
 
 static int _config_server(int argc, char *argv[], dns_server_type_t type, int default_port)
 {
@@ -225,7 +228,16 @@ static int _config_server(int argc, char *argv[], dns_server_type_t type, int de
 			break;
 		}
 		case 254: {
-			server->set_mark = atoll(optarg);
+			char *endptr = NULL;
+			unsigned long long mark = 0;
+			errno = 0;
+			mark = strtoull(optarg, &endptr, 0);
+			if (optarg[0] == '\0' || optarg[0] == '-' || isspace((unsigned char)optarg[0]) || *endptr != '\0' ||
+				errno != 0 || mark > UINT_MAX) {
+				tlog(TLOG_ERROR, "invalid set-mark value: %s", optarg);
+				goto errout;
+			}
+			server->set_mark = (long long)mark;
 			break;
 		}
 		case 256: {
