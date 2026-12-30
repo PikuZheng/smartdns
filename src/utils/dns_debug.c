@@ -69,6 +69,10 @@ int dns_packet_save(const char *dir, const char *type, const char *from, const v
 	struct timeval tm_val;
 	struct stat sb;
 
+	if (packet == NULL || packet_len <= 0) {
+		return -1;
+	}
+
 	if (stat(dir, &sb) != 0) {
 		mkdir(dir, 0750);
 	}
@@ -88,7 +92,7 @@ int dns_packet_save(const char *dir, const char *type, const char *from, const v
 			 ptm->tm_year + 1900, ptm->tm_mon + 1, ptm->tm_mday, ptm->tm_hour, ptm->tm_min, ptm->tm_sec,
 			 (int)(tm_val.tv_usec / 1000));
 
-	data = malloc(PACKET_BUF_SIZE);
+	data = malloc(PACKET_BUF_SIZE + sizeof(uint32_t) * 2 + (size_t)packet_len);
 	if (data == NULL) {
 		return -1;
 	}
