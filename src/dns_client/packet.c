@@ -31,7 +31,9 @@ int _dns_client_setup_server_packet(struct dns_server_info *server_info, struct 
 	int encode_len = 0;
 	bool server_ecs = server_info->ecs_ipv4.enable || server_info->ecs_ipv6.enable;
 	bool hitchhiking = (server_info->flags.server_flag & SERVER_FLAG_HITCHHIKING) != 0;
-	bool keepalive = server_info->flags.tcp_keepalive > 0;
+	/* RFC 9250 section 5.5.2: edns-tcp-keepalive MUST NOT be sent over DoQ,
+	 * section 4.3.3 treats it as a fatal protocol error. */
+	bool keepalive = server_info->type != DNS_SERVER_QUIC && server_info->flags.tcp_keepalive > 0;
 
 	*packet_data = default_packet;
 	*packet_data_len = default_packet_len;
