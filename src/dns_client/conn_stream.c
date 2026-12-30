@@ -20,6 +20,11 @@
 
 #include "smartdns/util.h"
 
+#if defined(OSSL_QUIC1_VERSION) && !defined(OPENSSL_NO_QUIC)
+/* RFC 9250 section 4.3: DOQ_REQUEST_CANCELLED */
+#define DOQ_REQUEST_CANCELLED 0x3
+#endif
+
 struct dns_conn_stream *_dns_client_conn_stream_new(void)
 {
 	struct dns_conn_stream *stream = NULL;
@@ -103,7 +108,11 @@ void _dns_client_conn_server_streams_free(struct dns_server_info *server_info, s
 		stream->server_info = NULL;
 		if (stream->quic_stream) {
 #if defined(OSSL_QUIC1_VERSION) && !defined(OPENSSL_NO_QUIC)
-			SSL_stream_reset(stream->quic_stream, NULL, 0);
+			/* RFC 9250 section 4.3.1: send STOP_SENDING (emitted by SSL_free)
+			 * to cancel the transaction; OpenSSL has no public API to set the
+			 * STOP_SENDING code, so use DOQ_REQUEST_CANCELLED on RESET_STREAM. */
+			SSL_STREAM_RESET_ARGS args = {stream->type == DNS_SERVER_QUIC ? DOQ_REQUEST_CANCELLED : 0};
+			SSL_stream_reset(stream->quic_stream, &args, sizeof(args));
 #endif
 			SSL_free(stream->quic_stream);
 			stream->quic_stream = NULL;
