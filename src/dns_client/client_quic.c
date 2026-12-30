@@ -370,6 +370,35 @@ errout:
 }
 
 #if defined(OSSL_QUIC1_VERSION) && !defined (OPENSSL_NO_QUIC)
+static int _dns_client_process_recv_quic(struct dns_server_info *server_info, struct dns_conn_stream *conn_stream)
+{
+	int msg_len = 0;
+	unsigned short qid = 0;
+
+	if (conn_stream->query == NULL || conn_stream->recv_buff.len < 2) {
+		tlog(TLOG_DEBUG, "quic response from %s is incomplete.", server_info->ip);
+		goto errout;
+	}
+
+	msg_len = ntohs(*((unsigned short *)(conn_stream->recv_buff.data)));
+	if (msg_len < 12 || msg_len >= DNS_IN_PACKSIZE || conn_stream->recv_buff.len - 2 != msg_len) {
+		tlog(TLOG_DEBUG, "quic response length is invalid, server: %s, msg_len: %d, recv_len: %d", server_info->ip,
+			 msg_len, conn_stream->recv_buff.len - 2);
+		goto errout;
+	}
+
+	qid = htons(conn_stream->query->sid);
+	memcpy(conn_stream->recv_buff.data + 2, &qid, 2);
+	if (_dns_client_recv(server_info, conn_stream->recv_buff.data + 2, msg_len, NULL, 0) != 0) {
+		return -1;
+	}
+
+	return 0;
+errout:
+	server_info->prohibit = 1;
+	return -1;
+}
+
 static int _dns_client_process_quic_stream_read(struct dns_server_info *server_info,
 												struct dns_conn_stream *conn_stream, SSL *quic_stream)
 {
@@ -401,6 +430,8 @@ static int _dns_client_process_quic_stream_read(struct dns_server_info *server_i
 				if (stream_ret > 0) {
 					stream_ret = -1;
 				}
+			} else if (server_info->type == DNS_SERVER_QUIC) {
+				stream_ret = _dns_client_process_recv_quic(server_info, conn_stream);
 			} else {
 				stream_ret = -1;
 			}
@@ -423,28 +454,8 @@ static int _dns_client_process_quic_stream_read(struct dns_server_info *server_i
 		}
 
 		if (server_info->type == DNS_SERVER_QUIC) {
-			unsigned short qid = htons(conn_stream->query->sid);
-			if (conn_stream->recv_buff.len < 2) {
-				errno = EAGAIN;
-				continue;
-			}
-
-			int msg_len = ntohs(*((unsigned short *)(conn_stream->recv_buff.data)));
-			if (msg_len <= 0 || msg_len >= DNS_IN_PACKSIZE) {
-				break;
-			}
-
-			if (msg_len > conn_stream->recv_buff.len - 2) {
-				errno = EAGAIN;
-				continue;
-			}
-
-			memcpy(conn_stream->recv_buff.data + 2, &qid, 2);
-			if (_dns_client_recv(server_info, conn_stream->recv_buff.data + 2, conn_stream->recv_buff.len - 2, NULL, 0) != 0) {
-				break;
-			}
-			stream_ret = 0;
-			break;
+			/* Wait for STREAM FIN, then validate the 2-octet length prefix exactly. */
+			continue;
 		}
 
 		stream_ret = -1;

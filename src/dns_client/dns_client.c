@@ -88,6 +88,11 @@ int _dns_client_recv(struct dns_server_info *server_info, unsigned char *inpacke
 	int request_num = 0;
 	int has_opt = 0;
 
+	if (inpacket == NULL || inpacket_len <= 0 || inpacket_len > DNS_IN_PACKSIZE) {
+		tlog(TLOG_DEBUG, "recv packet size is invalid, len = %d", inpacket_len);
+		return -1;
+	}
+
 	packet->head.tc = 0;
 
 	if (_dns_client_server_package_address_match(server_info, from, from_len) != 0) {
