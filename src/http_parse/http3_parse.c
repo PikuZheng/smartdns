@@ -411,11 +411,11 @@ static int http3_build_body_payload(const uint8_t *body, int body_len, uint8_t *
 
 static int _quicvarint_decode(const uint8_t *buffer, int buffer_len, uint64_t *value)
 {
-	if ((buffer[0] & 0xC0) == 0x00) {
-		if (buffer_len < 1) {
-			return -1;
-		}
+	if (buffer_len < 1) {
+		return -1;
+	}
 
+	if ((buffer[0] & 0xC0) == 0x00) {
 		*value = buffer[0];
 		return 1;
 	} else if ((buffer[0] & 0xC0) == 0x40) {
