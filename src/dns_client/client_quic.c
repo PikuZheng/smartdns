@@ -277,6 +277,10 @@ int _dns_client_create_socket_quic(struct dns_server_info *server_info, const ch
 
 	SSL_set_blocking_mode(ssl, 0);
 	SSL_set_default_stream_mode(ssl, SSL_DEFAULT_STREAM_MODE_NONE);
+	if (server_info->type == DNS_SERVER_QUIC) {
+		/* RFC 9250 section 4.3.3: server-initiated or unidirectional streams are fatal. */
+		SSL_set_incoming_stream_policy(ssl, SSL_INCOMING_STREAM_POLICY_REJECT, DOQ_PROTOCOL_ERROR);
+	}
 	if (_dns_client_setup_quic_ssl_bio(server_info, ssl, fd, proxy) != 0) {
 		tlog(TLOG_ERROR, "ssl set fd failed.");
 		goto errout;
