@@ -1155,6 +1155,15 @@ int _dns_client_process_tls(struct dns_server_info *server_info, struct epoll_ev
 			safe_strncpy(server_info->alpn_selected, "http/1.1", sizeof(server_info->alpn_selected));
 		}
 
+		/* RFC 9250 section 4.1: DoQ requires ALPN "doq". */
+		if (server_info->type == DNS_SERVER_QUIC &&
+			(alpn_data == NULL || alpn_len != sizeof("doq") - 1 || memcmp(alpn_data, "doq", sizeof("doq") - 1) != 0)) {
+			server_info->prohibit = 1;
+			pthread_mutex_unlock(&server_info->lock);
+			tlog(TLOG_WARN, "quic server %s:%d ALPN is not doq, prohibit.", server_info->ip, server_info->port);
+			goto errout;
+		}
+
 		server_info->status = DNS_SERVER_STATUS_CONNECTED;
 		pthread_mutex_unlock(&server_info->lock);
 		memset(&fd_event, 0, sizeof(fd_event));
