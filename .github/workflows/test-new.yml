@@ -157,7 +157,13 @@ jobs:
 #        uses: actions/upload-artifact@v2
 #        with:
 #          path: ${{ github.workspace }}/build/
-
+      - name: Delay before release
+        continue-on-error: true
+        run: |
+          case "${{ matrix.goarch }}" in
+            luci-compat) sleep 10 ;;
+            luci-lite)   sleep 20 ;;
+          esac
       - name: Generate release tag
         id: tag
         run: |
