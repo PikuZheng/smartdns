@@ -139,6 +139,8 @@ struct dns_server_info {
 	/* HTTP/2 context - connection level, shared across requests */
 	struct http2_ctx *http2_ctx;
 	char alpn_selected[32];
+	/* DoQ application error code (RFC 9250 section 4.3) for connection close */
+	uint64_t quic_error_code;
 
 	dns_server_security_status security_status;
 

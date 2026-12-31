@@ -23,6 +23,14 @@
 
 #include <sys/epoll.h>
 
+/* RFC 9250 section 4.3: DoQ application error codes */
+#define DOQ_NO_ERROR 0x0
+#define DOQ_INTERNAL_ERROR 0x1
+#define DOQ_PROTOCOL_ERROR 0x2
+#define DOQ_REQUEST_CANCELLED 0x3
+#define DOQ_EXCESSIVE_LOAD 0x4
+#define DOQ_UNSPECIFIED_ERROR 0x5
+
 #ifdef __cplusplus
 extern "C" {
 #endif /*__cplusplus */

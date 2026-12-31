@@ -187,6 +187,9 @@ again:
 	}
 	server_status = server_info->status;
 	server_info->status = DNS_SERVER_STATUS_DISCONNECTED;
+#if defined(OSSL_QUIC1_VERSION) && !defined(OPENSSL_NO_QUIC)
+	uint64_t quic_error_code = server_info->quic_error_code;
+#endif
 
 	if (server_info->ssl) {
 		/* Shutdown ssl */
@@ -202,7 +205,8 @@ again:
 			{
 				if (conn_stream->quic_stream) {
 #if defined(OSSL_QUIC1_VERSION) && !defined(OPENSSL_NO_QUIC)
-					SSL_stream_reset(conn_stream->quic_stream, NULL, 0);
+					SSL_STREAM_RESET_ARGS args = {quic_error_code};
+					SSL_stream_reset(conn_stream->quic_stream, &args, sizeof(args));
 #endif
 					SSL_free(conn_stream->quic_stream);
 					conn_stream->quic_stream = NULL;

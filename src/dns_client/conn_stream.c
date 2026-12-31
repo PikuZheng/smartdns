@@ -16,14 +16,10 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "client_quic.h"
 #include "conn_stream.h"
 
 #include "smartdns/util.h"
-
-#if defined(OSSL_QUIC1_VERSION) && !defined(OPENSSL_NO_QUIC)
-/* RFC 9250 section 4.3: DOQ_REQUEST_CANCELLED */
-#define DOQ_REQUEST_CANCELLED 0x3
-#endif
 
 struct dns_conn_stream *_dns_client_conn_stream_new(void)
 {
