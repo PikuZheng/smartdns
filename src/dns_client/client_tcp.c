@@ -509,9 +509,12 @@ void _dns_client_check_tcp(void)
 		if (server_info->type == DNS_SERVER_QUIC || server_info->type == DNS_SERVER_HTTP3) {
 			if (server_info->ssl) {
 				_ssl_do_handevent(server_info);
-				if (SSL_get_shutdown(server_info->ssl) != 0) {
+				/* Close 1s before OpenSSL's idle timeout expires. */
+				if (SSL_get_shutdown(server_info->ssl) != 0 ||
+					now - server_info->last_recv >= DNS_QUIC_IDLE_TIMEOUT - 1) {
 					_dns_client_close_socket_ext(server_info, 1);
-					tlog(TLOG_DEBUG, "quick server %s:%d shutdown.", server_info->ip, server_info->port);
+					tlog(TLOG_DEBUG, "quic server %s:%d idle timeout or shutdown.", server_info->ip,
+						 server_info->port);
 				}
 			}
 		}

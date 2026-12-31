@@ -693,6 +693,9 @@ int _dns_client_process_quic(struct dns_server_info *server_info, struct epoll_e
 			return ret;
 		}
 
+		/* RFC 9250 section 4.4: track time since last packet from server. */
+		time(&server_info->last_recv);
+
 		if (_dns_client_process_quic_poll(server_info) != 0) {
 			goto errout;
 		}
@@ -813,6 +816,23 @@ int _dns_client_send_quic_data(struct dns_query_struct *query, struct dns_server
 	int ret = 0;
 
 	_dns_client_conn_server_streams_free(server_info, query);
+
+	/* Avoid sending on a connection that is about to hit OpenSSL's idle timeout. */
+	if (server_info->type == DNS_SERVER_QUIC || server_info->type == DNS_SERVER_HTTP3) {
+		time_t now = 0;
+		int idle_timeout = 0;
+		time(&now);
+		pthread_mutex_lock(&server_info->lock);
+		idle_timeout = (server_info->status == DNS_SERVER_STATUS_CONNECTED &&
+						now - server_info->last_recv >= DNS_QUIC_IDLE_TIMEOUT - 1);
+		pthread_mutex_unlock(&server_info->lock);
+		if (idle_timeout) {
+			tlog(TLOG_DEBUG, "quic server %s idle timeout, reconnect.", server_info->ip);
+			_dns_client_close_socket_ext(server_info, 1);
+			errno = ECONNRESET;
+			return -1;
+		}
+	}
 
 	if (server_info->ssl == NULL) {
 		tlog(TLOG_DEBUG, "ssl is invalid, server %s", server_info->ip);

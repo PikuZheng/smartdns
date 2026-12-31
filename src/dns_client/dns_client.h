@@ -47,6 +47,11 @@ extern "C" {
 #define DNS_HOSTNAME_LEN 128
 #define DNS_TCP_BUFFER (64 * 1024)
 #define DNS_TCP_IDLE_TIMEOUT (60 * 10)
+/* OpenSSL 3.2+ QUIC default max_idle_timeout is 30s (RFC 9000 section 10.1,
+ * RFC 9250 section 4.4). Declared explicitly; if not using the default, call
+ * SSL_set_max_idle_timeout(ssl, DNS_QUIC_IDLE_TIMEOUT * 1000) during QUIC
+ * connection setup so the negotiated value matches these idle checks. */
+#define DNS_QUIC_IDLE_TIMEOUT (30)
 #define DNS_TCP_CONNECT_TIMEOUT (5)
 #define DNS_QUERY_TIMEOUT (500)
 #define DNS_QUERY_RETRY (4)
