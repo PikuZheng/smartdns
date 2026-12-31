@@ -292,6 +292,11 @@ static int _config_server(int argc, char *argv[], dns_server_type_t type, int de
 			break;
 		}
 		case 266: {
+			/* RFC 9250 section 4.1: DoQ always uses ALPN "doq". */
+			if (type == DNS_SERVER_QUIC) {
+				tlog(TLOG_WARN, "alpn is not supported for quic server, ignore: %s", optarg);
+				break;
+			}
 			safe_strncpy(server->alpn, optarg, DNS_MAX_ALPN_LEN);
 			break;
 		}
