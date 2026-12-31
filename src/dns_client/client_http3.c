@@ -84,6 +84,11 @@ errout:
 }
 
 #if defined(OSSL_QUIC1_VERSION) && !defined (OPENSSL_NO_QUIC)
+static void _dns_client_http3_set_quic_error(struct dns_server_info *server_info, uint64_t error_code)
+{
+	server_info->quic_error_code = error_code;
+}
+
 int _dns_client_process_recv_http3(struct dns_server_info *server_info, struct dns_conn_stream *conn_stream)
 {
 	int ret = 0;
@@ -91,6 +96,10 @@ int _dns_client_process_recv_http3(struct dns_server_info *server_info, struct d
 	uint8_t *pkg_data = NULL;
 	int pkg_len = 0;
 	int has_content_length = 0;
+
+	if (server_info->quic_error_code == 0) {
+		server_info->quic_error_code = H3_NO_ERROR;
+	}
 
 	http_head = http_head_init(4096, HTTP_VERSION_3_0);
 	if (http_head == NULL) {
@@ -100,6 +109,11 @@ int _dns_client_process_recv_http3(struct dns_server_info *server_info, struct d
 	ret = http_head_parse(http_head, conn_stream->recv_buff.data, conn_stream->recv_buff.len);
 	if (ret < 0) {
 		if (ret == -1) {
+			if (conn_stream->recv_done != 0) {
+				/* response stream ended before the HTTP/3 message was complete */
+				_dns_client_http3_set_quic_error(server_info, H3_MESSAGE_ERROR);
+				goto errout;
+			}
 			errno = EAGAIN;
 			ret = 1;
 			goto out;
@@ -111,11 +125,13 @@ int _dns_client_process_recv_http3(struct dns_server_info *server_info, struct d
 		}
 
 		tlog(TLOG_DEBUG, "remote server not supported.");
+		_dns_client_http3_set_quic_error(server_info, H3_MESSAGE_ERROR);
 		goto errout;
 	}
 
 	if (http_head_get_httpcode(http_head) == 0) {
 		/* invalid http3 response */
+		_dns_client_http3_set_quic_error(server_info, H3_MESSAGE_ERROR);
 		server_info->prohibit = 1;
 		goto errout;
 	}
@@ -136,6 +152,7 @@ int _dns_client_process_recv_http3(struct dns_server_info *server_info, struct d
 			ret = 1;
 			goto out;
 		}
+		_dns_client_http3_set_quic_error(server_info, H3_MESSAGE_ERROR);
 		goto errout;
 	}
 
@@ -146,6 +163,7 @@ int _dns_client_process_recv_http3(struct dns_server_info *server_info, struct d
 			goto out;
 		}
 
+		_dns_client_http3_set_quic_error(server_info, H3_MESSAGE_ERROR);
 		goto errout;
 	}
 	ret = 0;

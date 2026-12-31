@@ -89,11 +89,12 @@ int _ssl_shutdown(struct dns_server_info *server)
 	}
 
 #if defined(OSSL_QUIC1_VERSION) && !defined(OPENSSL_NO_QUIC)
-	if (server->type == DNS_SERVER_QUIC && server->quic_error_code != DOQ_NO_ERROR) {
+	if ((server->type == DNS_SERVER_QUIC || server->type == DNS_SERVER_HTTP3) &&
+		server->quic_error_code != DOQ_NO_ERROR) {
 		SSL_SHUTDOWN_EX_ARGS args = {0};
 		args.quic_error_code = server->quic_error_code;
 		ret = SSL_shutdown_ex(server->ssl, 0, &args, sizeof(args));
-		server->quic_error_code = DOQ_NO_ERROR;
+		server->quic_error_code = server->type == DNS_SERVER_HTTP3 ? H3_NO_ERROR : DOQ_NO_ERROR;
 	} else
 #endif
 	{
