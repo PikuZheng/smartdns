@@ -373,6 +373,7 @@ errout:
 static int _dns_client_process_recv_quic(struct dns_server_info *server_info, struct dns_conn_stream *conn_stream)
 {
 	int msg_len = 0;
+	unsigned short msg_id = 0;
 	unsigned short qid = 0;
 
 	if (conn_stream->query == NULL || conn_stream->recv_buff.len < 2) {
@@ -384,6 +385,13 @@ static int _dns_client_process_recv_quic(struct dns_server_info *server_info, st
 	if (msg_len < 12 || msg_len >= DNS_IN_PACKSIZE || conn_stream->recv_buff.len - 2 != msg_len) {
 		tlog(TLOG_DEBUG, "quic response length is invalid, server: %s, msg_len: %d, recv_len: %d", server_info->ip,
 			 msg_len, conn_stream->recv_buff.len - 2);
+		goto errout;
+	}
+
+	/* RFC 9250 section 4.2.1/4.3.3: DNS Message ID MUST be zero in DoQ. */
+	msg_id = ntohs(*((unsigned short *)(conn_stream->recv_buff.data + 2)));
+	if (msg_id != 0) {
+		tlog(TLOG_DEBUG, "quic response message id is not zero, server: %s, id: %d", server_info->ip, msg_id);
 		goto errout;
 	}
 
