@@ -387,7 +387,7 @@ static int _dns_client_process_recv_quic(struct dns_server_info *server_info, st
 	}
 
 	msg_len = ntohs(*((unsigned short *)(conn_stream->recv_buff.data)));
-	if (msg_len < 12 || msg_len >= DNS_IN_PACKSIZE || conn_stream->recv_buff.len - 2 != msg_len) {
+	if (msg_len < 12 || msg_len > DNS_TCP_BUFFER - 2 || conn_stream->recv_buff.len - 2 != msg_len) {
 		tlog(TLOG_DEBUG, "quic response length is invalid, server: %s, msg_len: %d, recv_len: %d", server_info->ip,
 			 msg_len, conn_stream->recv_buff.len - 2);
 		goto errout;
