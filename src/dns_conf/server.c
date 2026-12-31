@@ -292,9 +292,12 @@ static int _config_server(int argc, char *argv[], dns_server_type_t type, int de
 			break;
 		}
 		case 266: {
-			/* RFC 9250 section 4.1: DoQ always uses ALPN "doq". */
-			if (type == DNS_SERVER_QUIC) {
-				tlog(TLOG_WARN, "alpn is not supported for quic server, ignore: %s", optarg);
+			/* RFC 9250 section 4.1: DoQ always uses ALPN "doq".
+			 * RFC 9114 section 3.1: the h3 endpoint advertises only "h3",
+			 * a custom ALPN would break HTTP/3 negotiation. */
+			if (type == DNS_SERVER_QUIC || type == DNS_SERVER_HTTP3) {
+				tlog(TLOG_WARN, "alpn is not supported for %s server, ignore: %s",
+					 type == DNS_SERVER_QUIC ? "quic" : "http3", optarg);
 				break;
 			}
 			safe_strncpy(server->alpn, optarg, DNS_MAX_ALPN_LEN);
