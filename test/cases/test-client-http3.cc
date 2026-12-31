@@ -631,6 +631,13 @@ TEST_F(ClientHTTP3, quic_poll_reference_keeps_stream_alive_until_poll_done)
 	_dns_client_conn_stream_put(stream);
 }
 
+/*
+ * Keep the original test name for compatibility. On canary, RFC-compliant long
+ * DoQ responses (up to 64K) are accepted, so dns_packet_save() grows its buffer
+ * instead of rejecting them; this test actually verifies "accepts oversized
+ * packet" behavior. Packets above the 4K DNS processing limit are silently
+ * dropped later in the receive path.
+ */
 TEST_F(ClientHTTP3, dns_packet_save_rejects_oversized_packet)
 {
 	char dir_tmpl[] = "/tmp/smartdns-pkt-save-XXXXXX";
@@ -638,9 +645,12 @@ TEST_F(ClientHTTP3, dns_packet_save_rejects_oversized_packet)
 	ASSERT_NE(dir, nullptr);
 
 	std::vector<unsigned char> oversized(10000, 0x41);
-	EXPECT_EQ(dns_packet_save(dir, "client", "127.0.0.1", oversized.data(), (int)oversized.size()), -1);
+	EXPECT_EQ(dns_packet_save(dir, "client", "127.0.0.1", oversized.data(), (int)oversized.size()), 0);
 	EXPECT_EQ(dns_packet_save(dir, "client", "127.0.0.1", oversized.data(), -1), -1);
+	EXPECT_EQ(dns_packet_save(dir, "client", "127.0.0.1", oversized.data(), 0), -1);
 
+	/* dns_packet_save uses millisecond timestamp names with O_EXCL. */
+	usleep(2000);
 	std::vector<unsigned char> small_pkt(12, 0x00);
 	EXPECT_EQ(dns_packet_save(dir, "client", "127.0.0.1", small_pkt.data(), (int)small_pkt.size()), 0);
 
