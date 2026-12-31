@@ -324,6 +324,7 @@ int _dns_client_create_socket_quic(struct dns_server_info *server_info, const ch
 	server_info->fd = fd;
 	server_info->ssl = ssl;
 	server_info->ssl_write_len = -1;
+	server_info->quic_error_code = DOQ_NO_ERROR;
 	server_info->status = DNS_SERVER_STATUS_CONNECTING;
 	server_info->proxy = proxy;
 
@@ -403,6 +404,7 @@ static int _dns_client_process_recv_quic(struct dns_server_info *server_info, st
 
 	return 0;
 errout:
+	server_info->quic_error_code = DOQ_PROTOCOL_ERROR;
 	server_info->prohibit = 1;
 	return -1;
 }
