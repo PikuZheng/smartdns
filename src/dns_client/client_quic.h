@@ -33,6 +33,7 @@
 
 /* RFC 9114 section 8.1: HTTP/3 application error codes (H3) */
 #define H3_NO_ERROR 0x100
+#define H3_GENERAL_PROTOCOL_ERROR 0x101
 #define H3_MESSAGE_ERROR 0x10e
 
 #ifdef __cplusplus

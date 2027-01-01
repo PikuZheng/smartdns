@@ -1165,6 +1165,19 @@ int _dns_client_process_tls(struct dns_server_info *server_info, struct epoll_ev
 			goto errout;
 		}
 
+		/* RFC 9114 section 2.2/3.2: HTTP/3 requires ALPN "h3"; a QUIC connection
+		 * without it is not an HTTP/3 connection and must not carry HTTP/3 frames. */
+		if (server_info->type == DNS_SERVER_HTTP3 &&
+			(alpn_data == NULL || alpn_len != sizeof("h3") - 1 || memcmp(alpn_data, "h3", sizeof("h3") - 1) != 0)) {
+			server_info->quic_error_code = H3_GENERAL_PROTOCOL_ERROR;
+			server_info->prohibit = 1;
+			pthread_mutex_unlock(&server_info->lock);
+			tlog(TLOG_WARN, "http3 server %s:%d ALPN is not h3, prohibit.", server_info->ip, server_info->port);
+			/* Send QUIC CONNECTION_CLOSE with the RFC 9114 section 8.1 error code. */
+			_ssl_shutdown(server_info);
+			goto errout;
+		}
+
 		server_info->status = DNS_SERVER_STATUS_CONNECTED;
 		pthread_mutex_unlock(&server_info->lock);
 		memset(&fd_event, 0, sizeof(fd_event));
