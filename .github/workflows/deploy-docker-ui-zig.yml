@@ -165,7 +165,7 @@ jobs:
           fi
           cd ${{ github.workspace }}
           cat >> Dockerfile.unknown << 'EOF'
-          FROM alpine:3.24
+          FROM alpine:3.25
           ENV TZ="CST-8"
           ENV MALLOC_CONF="background_thread:false,dirty_decay_ms:0,muzzy_decay_ms:0,narenas:1,tcache:false,metadata_thp:disabled,oversize_threshold:0,retain:false,lg_extent_max_active_fit:2"
           COPY ./src/smartdns /usr/sbin
