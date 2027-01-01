@@ -96,6 +96,7 @@ static int _config_server(int argc, char *argv[], dns_server_type_t type, int de
 	server->httphost[0] = '\0';
 	server->tls_host_verify[0] = '\0';
 	server->proxyname[0] = '\0';
+	server->alpn[0] = '\0';
 	server->set_mark = -1;
 	server->drop_packet_latency_ms = drop_packet_latency_ms;
 	server->tcp_keepalive = tcp_keepalive;
@@ -295,9 +296,9 @@ static int _config_server(int argc, char *argv[], dns_server_type_t type, int de
 			/* RFC 9250 section 4.1: DoQ always uses ALPN "doq".
 			 * RFC 9114 section 3.1: the h3 endpoint advertises only "h3",
 			 * a custom ALPN would break HTTP/3 negotiation. */
-			if (type == DNS_SERVER_QUIC || type == DNS_SERVER_HTTP3) {
-				tlog(TLOG_WARN, "alpn is not supported for %s server, ignore: %s",
-					 type == DNS_SERVER_QUIC ? "quic" : "http3", optarg);
+			if (type != DNS_SERVER_TLS && type != DNS_SERVER_HTTPS) {
+				tlog(TLOG_WARN, "unsupported server option: %s at '%s:%d'.", argv[optind - 1],
+					 conf_get_conf_file(), conf_get_current_lineno());
 				break;
 			}
 			safe_strncpy(server->alpn, optarg, DNS_MAX_ALPN_LEN);
