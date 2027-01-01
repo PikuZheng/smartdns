@@ -119,7 +119,7 @@ jobs:
           make -C /workdir all -j$(nproc) VER=${{needs.get-version.outputs.CUR_VERSION}}-canary  EXTRA_CFLAGS="-UHAVE_UNWIND_BACKTRACE"
           #zig objcopy --strip-all /workdir/src/smartdns || true
           EOF
-          docker run -i --rm -v ${{ github.workspace }}:/workdir alpine:3.24 sh /workdir/docker-openssl.sh
+          docker run -i --rm -v ${{ github.workspace }}:/workdir alpine:3.25 sh /workdir/docker-openssl.sh
       - name: build-nextjs
         run: |
           cd ${{ github.workspace }}
@@ -164,7 +164,7 @@ jobs:
           fi
           cd ${{ github.workspace }}
           cat >> Dockerfile.unknown << 'EOF'
-          FROM alpine:3.24
+          FROM alpine:3.25
           ENV TZ="CST-8"
           ENV MALLOC_CONF="background_thread:false,dirty_decay_ms:0,muzzy_decay_ms:0,narenas:1,tcache:false,metadata_thp:disabled,oversize_threshold:0,retain:false,lg_extent_max_active_fit:2"
           COPY ./src/smartdns /usr/sbin
@@ -184,7 +184,7 @@ jobs:
             docker buildx build --no-cache --platform linux/$GOARCH --push -t pikuzheng/smartdns:ui-$GOARCH-canary -f Dockerfile.unknown .
           fi
           cat >> Dockerfile.minimum << 'EOF'
-          FROM alpine:3.24 AS builder
+          FROM alpine:3.25 AS builder
           RUN apk add --no-cache ca-certificates
           FROM scratch
           ENV TZ="CST-8"
@@ -251,7 +251,7 @@ jobs:
           make -C /workdir/plugin/dhcp_server
           #zig objcopy --strip-all /workdir/src/smartdns || true
           EOF
-          docker run -i --rm -v ${{ github.workspace }}:/workdir alpine:3.24 sh /workdir/docker-openssl.sh
+          docker run -i --rm -v ${{ github.workspace }}:/workdir alpine:3.25 sh /workdir/docker-openssl.sh
           cp ${{ github.workspace }}/plugin/dhcp_server/dhcp_server.so ${{ github.workspace }}/build/dhcp_server-$GOARCH.so
       - name: release ipk
         run: |
@@ -292,7 +292,7 @@ jobs:
           #zig objcopy --strip-all /workdir/src/smartdns || true
           EOF
           sed -i "s/VER=.*/VER=${{needs.get-version.outputs.CUR_VERSION}}/" ${{ github.workspace }}/package/build-pkg.sh
-          docker run -i --rm -v ${{ github.workspace }}:/workdir alpine:3.24 sh /workdir/docker-openssl.sh
+          docker run -i --rm -v ${{ github.workspace }}:/workdir alpine:3.25 sh /workdir/docker-openssl.sh
       - name: general tag and release ipk
         id: tag
         run: |
